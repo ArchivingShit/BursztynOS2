@@ -1,0 +1,108 @@
+# ai vibecoded script
+name: Update BursztynOS Archive
+
+on:
+  workflow_dispatch:
+
+  schedule:
+    - cron: '0 0 * * *'
+
+  push:
+    branches:
+      - trunk
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-bursztynos-archive
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Sync BursztynOS source
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Check upstream and update archive
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_URL="https://github.com/Programista-Art/BursztynOS.git"
+
+          echo "Checking upstream repository..."
+
+          REMOTE_INFO=$(git ls-remote --symref "$UPSTREAM_URL" HEAD)
+
+          UPSTREAM_BRANCH=$(echo "$REMOTE_INFO" | awk '$1 == "ref:" && $3 == "HEAD" {
+            sub("refs/heads/", "", $2)
+            print $2
+            exit
+          }')
+
+          if [ -z "$UPSTREAM_BRANCH" ]; then
+            echo "ERROR: Could not determine upstream default branch."
+            exit 1
+          fi
+
+          echo "Upstream branch: $UPSTREAM_BRANCH"
+
+          git fetch --no-tags --depth=1 "$UPSTREAM_URL" \
+            "refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/$UPSTREAM_BRANCH"
+
+          UPSTREAM_SHA=$(git rev-parse "refs/remotes/upstream/$UPSTREAM_BRANCH")
+
+          echo "Latest upstream commit: $UPSTREAM_SHA"
+
+          MARKER="archive/.upstream-commit"
+
+          CURRENT_SHA=""
+          if [ -f "$MARKER" ]; then
+            CURRENT_SHA=$(cat "$MARKER")
+          fi
+
+          if [ "$CURRENT_SHA" = "$UPSTREAM_SHA" ]; then
+            echo "Already up to date. Nothing to do."
+            exit 0
+          fi
+
+          echo "New upstream commit detected!"
+          echo "Previous: ${CURRENT_SHA:-none}"
+          echo "Current:  $UPSTREAM_SHA"
+
+          echo "Replacing vendored source..."
+
+          rm -rf archive
+          mkdir -p archive
+
+          git archive "$UPSTREAM_SHA" | tar -xf - -C archive
+
+          echo "$UPSTREAM_SHA" > "$MARKER"
+
+          echo "Updated archive contents."
+
+      - name: Commit and push changes
+        run: |
+          set -e
+
+          git add -A archive
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "UPDEJCIK BURSZTYN OS (aka SLOP OS) DO ARCHIWUM GUYSSS!"
+
+          git push origin "HEAD:${GITHUB_REF_NAME}"
