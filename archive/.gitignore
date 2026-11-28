@@ -1,0 +1,130 @@
+# Bursztyn OS — artefakty lokalne (nie pushować na GitHub)
+
+# --- Kompilacja / link / zależności ---
+*.o
+*.su
+*.d
+*.bak
+/*.elf
+/*.bin
+/*.bin.bz
+/*.pak
+
+# --- ISO i staging GRUB ---
+*.iso
+# Wyjatek: publikowany obraz startowy jest wersjonowany celowo.
+!/BursztynOS.iso
+/isodir/
+.isodir_ci_test/
+
+# --- Lokalne CI, fuzz, scratch testów bezpieczeństwa ---
+.local-ci/
+.fuzz-build/
+.fuzz-corpus/
+.aslr-test/
+.bws-test/
+.ssp-test/
+.tapety-sources.manifest
+
+# --- QEMU / dyski / logi ---
+*.img
+*.pid
+*.log
+.qt/
+.logi_qemu/
+logi_qemu/
+.test_run/
+.testrun/
+.test_run_*/
+.installer-build/
+.installertest/
+.installer-run/
+
+# --- Katalogi testów QEMU / regresji (scratch) ---
+.hda-test/
+.kontrolki4-qemu/
+.kontrolki4-test/
+.mimocode/
+.motywytest/
+.nettest/
+.phase20_test/
+.pointingtest/
+.qemu_ci/
+.suite_test/
+.virtiotest/
+.wm-test/
+.input-test/
+.husarz-test/
+.bsf-test/
+.bursztyn-ui-test/
+
+# --- Python ---
+**/__pycache__/
+*.pyc
+*.pyo
+
+# --- Sekrety / lokalne klucze ---
+
+# --- Binaria host-harnessów budowane w drzewie źródeł ---
+testy/test_bur_loader
+
+# --- Prywatne audyty release ---
+/.release-audit/
+/.release-private/
+
+# --- Jednorazowe skrypty probe (lokalny debug linkera) ---
+narzedzia/build_iso_until_ok.sh
+narzedzia/probe_td_linker.ld
+narzedzia/probe_test_dzwieku_link.sh
+narzedzia/run_probe_td.sh
+
+# --- Artefakty sesji QEMU / logi prob (2026-11) ---
+.bsf-test/var-wyd-diag
+docs/bursztynowy-zasobnik-2026-11-20/
+dane/muzyka/
+.qemu-*.err
+.qemu-*.out
+qemu_*.log
+test_serial_probe.log
+prze*.log
+q7*.log
+qsdl.log
+qgeom.log
+qkeep.log
+qhost.log
+qfix.log
+qres.log
+qvga.log
+qfinal.log
+boot*.log
+
+.build-config/
+.isodir_*/
+
+.splash-preview/
+
+# Local integration verification outputs
+/.signature-test/
+/BursztynOS.iso
+jadro/fs/skroty_systemowe.generated.h
+jadro/gui/kursor_rozciagania.generated.h
+.tls-fixture/
+jadro/siec/tls_test_ca.generated.h
+
+.galeria.stamp
+.muzyka.stamp
+
+# --- Wyjscie harnessow testowych (odtwarzane przy kazdym przebiegu; 2026-11-16) ---
+# Harness BWS 97 (testy/test_zakonczenie_qemu.py): bloby, kernel.elf, staging ISO, kopia jadro/fs, logi przebiegow.
+# Oryginalne logi serii 2026-11-15/16 zachowane w docs/zakonczenie-procesow-2026-11-16/.
+/.zakonczenie-test/
+# Staging ISO wariantow diagnostycznych (make ISO_DIR=isodir_<nazwa>); isodir_virtio_forensic/ pozostaje sledzony jako dowod audytu.
+/isodir_*/
+# Binarki bazowe pomiarow wydajnosci; .graphics-perf/baseline-kernel.bin pozostaje sledzony (SHA-256 cytowane w docs).
+/.graphics-perf/
+# Dowody w docs/ sa wersjonowane mimo globalnych regul *.log
+!/docs/zakonczenie-procesow-2026-11-16/**
+
+# --- Grajek: ikony przeskalowane przy budowaniu (narzedzia/przygotuj_zasoby_grajka.py) ---
+/grajek_zasoby/
+/.importer-test/
