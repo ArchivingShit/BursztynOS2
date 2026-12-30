@@ -56,6 +56,21 @@ struct BwsIpcOdbierz {
     uint8_t dane[BWS_IPC_MAX_DANYCH];
 };
 
+// BWS 114: (endpoint, bufor, sizeof, wersja=1). Metadane NIE sa tokenem delegacji.
+struct BwsIpcOdbierzTozsamosc {
+    BwsIpcOdbierz wiadomosc;
+    uint64_t generacja_nadawcy, domena_nadawcy, prawa_biezace;
+    uint32_t kontekst_aktualny, rezerwa;
+};
+static_assert(sizeof(BwsIpcOdbierzTozsamosc)==576,"ABI IPC tozsamosc");
+// BWS 114 v2: odbior jednego zlecenia z ograniczajacym kontekstem PZB. Konczy BWS 116.
+struct BwsIpcOdbierzZlecenie {
+    BwsIpcOdbierzTozsamosc tozsamosc;
+    uint64_t epoka_nadania,epoka_biezaca,domena_odbiorcy,zlecenie;
+    uint32_t status,rezerwa;
+};
+static_assert(sizeof(BwsIpcOdbierzZlecenie)==616,"ABI zlecenia IPC");
+
 enum BwsFileWatchOperacja : uint32_t {
     BWS_FILE_WATCH_DODAJ = 1,
     BWS_FILE_WATCH_USUN = 2

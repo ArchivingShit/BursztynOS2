@@ -209,6 +209,15 @@ bool ustaw_wskaznik_bloku(wezel_indeksowy* w, uint64_t idx, uint64_t blok_id, ui
     return true;
 }
 
+// Zwolniona tablica ma same puste wskazniki, nie zera: jesli trafi na dysk przed wezlem, plik nadal jest poprawny.
+static void zwolnij_tablice_posrednia(uint64_t id) {
+    if (!zwolnij_blok_danych(id)) return;
+    if (uint8_t* blk = pobierz_blok_danych(id)) {
+        for (uint64_t i = 0; i < PTRS_PER_BLOCK; ++i) reinterpret_cast<uint64_t*>(blk)[i] = BARK_BLOKU;
+        oznacz_blok_jako_brudny(absolutny_blok_danych(id));
+    }
+}
+
 bool zwolnij_wszystkie_bloki_wezla(wezel_indeksowy* w, uint64_t wezel_id) {
     if (!w) return false;
     // 1. Bezposrednie
@@ -231,7 +240,7 @@ bool zwolnij_wszystkie_bloki_wezla(wezel_indeksowy* w, uint64_t wezel_id) {
                 (void)zwolnij_blok_danych(child_id);
             }
         }
-        (void)zwolnij_blok_danych(id1);
+        zwolnij_tablice_posrednia(id1);
         w->blok_posredni_1 = BARK_BLOKU;
     }
     // 3. Podwojne posrednie
@@ -250,10 +259,10 @@ bool zwolnij_wszystkie_bloki_wezla(wezel_indeksowy* w, uint64_t wezel_id) {
                         (void)zwolnij_blok_danych(leaf_id);
                     }
                 }
-                (void)zwolnij_blok_danych(id2);
+                zwolnij_tablice_posrednia(id2);
             }
         }
-        (void)zwolnij_blok_danych(id_l1);
+        zwolnij_tablice_posrednia(id_l1);
         w->blok_posredni_2 = BARK_BLOKU;
     }
     w->blok_posredni_3 = BARK_BLOKU;
@@ -266,9 +275,6 @@ Storage::Partition bsp_partycja{};
 constexpr uint64_t BSP_START_LBA = 0; // LBA względne; translacja wyłącznie w Storage::read/write.
 
 constexpr uint32_t DOMYSLNY_LIMIT_SEKTOROW_OPERACJI = 32U;
-
-constexpr uint64_t MAX_LOADER_BUF =
-    512ULL * 1024ULL;
 
 constexpr size_t MAKS_DLUGOSC_SCIEZKI = 512;
 
@@ -360,17 +366,6 @@ bool ostatni_flush_ok = true;
 uint64_t brudne_bloki[MAKS_BRUDNYCH_BLOKOW] = {};
 size_t liczba_brudnych_blokow = 0;
 bool brudny_caly_system = false;
-
-/*
- * API loadera zachowuje dotychczasowy kontrakt zwracania statycznego
- * wskaznika. Bufor jest chroniony podczas wypelniania przez blokade PSF.
- *
- * Docelowo lepszym ABI bedzie:
- *   bool bsp_wczytaj_plik(..., void* dst, size_t cap, size_t* out)
- * albo obiekt/refcount, aby calkowicie usunac wspoldzielony bufor.
- */
-alignas(16)
-uint8_t bufor_wymiany_plikow[MAX_LOADER_BUF] = {};
 
 /*
  * Sektor do wstepnego odczytu superbloku.
@@ -804,6 +799,85 @@ bool czytaj_sektory_porcjami(
     return true;
 }
 
+/*
+ * KOLEJNOSC TRWALYCH ZAPISOW
+ *
+ * BSP2 nie ma dziennika, a walidacja odrzuca caly wolumin, gdy wezel wskazuje blok wolny w bitmapie. Dlatego zapis idzie
+ * etapami rozdzielonymi FLUSH: (1) bitmapa z nowymi blokami i jeszcze bez zwolnien, (2) dane, katalogi i tablice posrednie,
+ * (3) wezly, (4) bitmapa ostateczna. Zanik zasilania zostawia najwyzej zajete, nieuzywane bloki. Blok zwolniony wraca do
+ * przydzialu dopiero po etapie 4. Format na dysku bez zmian. Instalator zapisuje bez etapow: do znacznika ukonczenia
+ * jego wolumin i tak nie jest montowany.
+ */
+constexpr uint64_t BITMAPA_MAKS_BLOKOW = Storage::BspMaxBytes / PSF_ROZMIAR_BLOKU / 8ULL / PSF_ROZMIAR_BLOKU;
+alignas(8) uint8_t bitmapa_trwala[BITMAPA_MAKS_BLOKOW * PSF_ROZMIAR_BLOKU];   // zajetosc, ktora moze byc na dysku
+
+uint64_t bitmapa_bloki() {
+    return dysk_superblok && dysk_superblok->start_wezlow > 1 ? dysk_superblok->start_wezlow - 1 : 0;
+}
+bool kolejnosc_zapisu_wlaczona() {
+    return nosnik_blokowy_dostepny && zapis_trwaly_dozwolony && !blokowy_zapis_instalatora() &&
+           bitmapa_bloki() && bitmapa_bloki() <= BITMAPA_MAKS_BLOKOW;
+}
+void bitmapa_zapamietaj() {
+    if (bitmapa_bloki() <= BITMAPA_MAKS_BLOKOW)
+        kopiuj_pamiec(bitmapa_trwala, ram_dysk + PSF_ROZMIAR_BLOKU, bitmapa_bloki() * PSF_ROZMIAR_BLOKU);
+}
+bool bitmapa_zgodna() {
+    return Storage::equal(bitmapa_trwala, ram_dysk + PSF_ROZMIAR_BLOKU, bitmapa_bloki() * PSF_ROZMIAR_BLOKU);
+}
+bool zapisz_sektory_porcjami(uint64_t lba, uint64_t liczba_sektorow, const uint8_t* dane);
+
+// FLUSH miedzy etapami; nieudany jest w diagnostyce startu bledem FLUSH, a nie zapisu.
+bool flush_etapu() {
+    const BlockError wynik = Storage::partition_flush(bsp_partycja);
+    if (wynik == BlockError::Ok) return true;
+    if (stan_startu) { stan_startu->flush = PsfEtapStartu::Blad; stan_startu->bladBlokowy = wynik; }
+    blad_startu(PsfBladStartu::Flush);
+    return false;
+}
+
+// rezerwacja: dopisuje na dysku nowo zajete bloki i konczy FLUSH; w przeciwnym razie zapisuje ostateczna bitmape.
+bool bitmapa_na_dysk(bool rezerwacja) {
+    alignas(8) static uint8_t nowy[PSF_ROZMIAR_BLOKU];                          // pod blokada PSF
+    bool zapisano = false;
+    for (uint64_t b = 0; b < bitmapa_bloki(); ++b) {
+        uint8_t* trwaly = bitmapa_trwala + b * PSF_ROZMIAR_BLOKU;
+        const uint8_t* ram = ram_dysk + (1 + b) * PSF_ROZMIAR_BLOKU;
+        for (uint64_t i = 0; i < PSF_ROZMIAR_BLOKU; ++i) nowy[i] = rezerwacja ? uint8_t(trwaly[i] | ram[i]) : ram[i];
+        if (Storage::equal(nowy, trwaly, PSF_ROZMIAR_BLOKU)) continue;
+        if (!zapisz_sektory_porcjami(BSP_START_LBA + (1 + b) * (PSF_ROZMIAR_BLOKU / ROZMIAR_SEKTORA),
+                                     PSF_ROZMIAR_BLOKU / ROZMIAR_SEKTORA, nowy)) return false;
+        kopiuj_pamiec(trwaly, nowy, PSF_ROZMIAR_BLOKU);
+        zapisano = true;
+    }
+    return !rezerwacja || !zapisano || flush_etapu();
+}
+bool zapisz_dane_brudne() {
+    constexpr uint64_t SEKTORY = PSF_ROZMIAR_BLOKU / ROZMIAR_SEKTORA;
+    for (size_t i = 0; wpisy_cache && i < POJEMNOSC_CACHE_BLOKOW; ++i) {
+        if (!wpisy_cache[i].brudny || wpisy_cache[i].nr_bloku == UINT64_MAX) continue;
+        if (!zapisz_sektory_porcjami(BSP_START_LBA + wpisy_cache[i].nr_bloku * SEKTORY, SEKTORY, wpisy_cache[i].dane)) return false;
+        wpisy_cache[i].brudny = false;
+    }
+    return true;
+}
+// Superblok i wezly; bitmapa tylko na zadanie (przy zapisie etapami ma wlasne etapy).
+bool zapisz_metadane_brudne(bool z_bitmapa) {
+    constexpr uint64_t SEKTORY = PSF_ROZMIAR_BLOKU / ROZMIAR_SEKTORA;
+    const uint64_t wezly = dysk_superblok->start_wezlow, dane = dysk_superblok->start_danych;
+    if (brudny_caly_system) {
+        if (z_bitmapa) return zapisz_sektory_porcjami(BSP_START_LBA, dane * SEKTORY, ram_dysk);
+        return zapisz_sektory_porcjami(BSP_START_LBA, SEKTORY, ram_dysk) &&
+               zapisz_sektory_porcjami(BSP_START_LBA + wezly * SEKTORY, (dane - wezly) * SEKTORY, ram_dysk + wezly * PSF_ROZMIAR_BLOKU);
+    }
+    for (size_t i = 0; i < liczba_brudnych_blokow; ++i) {
+        const uint64_t nr = brudne_bloki[i];
+        if (nr >= dane || (!z_bitmapa && nr >= 1 && nr < wezly)) continue;
+        if (!zapisz_sektory_porcjami(BSP_START_LBA + nr * SEKTORY, SEKTORY, ram_dysk + nr * PSF_ROZMIAR_BLOKU)) return false;
+    }
+    return true;
+}
+
 bool bsp_zapisz_zmiany() {
     if (!ram_dysk ||
         !dysk_superblok) {
@@ -836,97 +910,16 @@ bool bsp_zapisz_zmiany() {
         return ostatni_flush_ok;
     }
 
-    const uint64_t sektory_na_blok =
-        static_cast<uint64_t>(
-            PSF_ROZMIAR_BLOKU) /
-        ROZMIAR_SEKTORA;
+    const bool kolejno = kolejnosc_zapisu_wlaczona();
+    bool sukces = !kolejno || bitmapa_na_dysk(true);
 
-    bool sukces = true;
-
-    if (brudny_caly_system) {
-        const uint64_t sektory_meta =
-            static_cast<uint64_t>(
-                dysk_superblok->
-                    start_danych) *
-            sektory_na_blok;
-
-        sukces =
-            zapisz_sektory_porcjami(
-                BSP_START_LBA,
-                sektory_meta,
-                ram_dysk
-            );
-
-        for (size_t i = 0; sukces && i < POJEMNOSC_CACHE_BLOKOW; ++i) {
-            if (wpisy_cache[i].brudny && wpisy_cache[i].nr_bloku != UINT64_MAX) {
-                uint64_t lba = BSP_START_LBA + wpisy_cache[i].nr_bloku * sektory_na_blok;
-                if (!zapisz_sektory_porcjami(lba, sektory_na_blok, wpisy_cache[i].dane)) {
-                    sukces = false;
-                } else {
-                    wpisy_cache[i].brudny = false;
-                }
-            }
-        }
-    } else {
-        for (size_t i = 0;
-             i < liczba_brudnych_blokow;
-             ++i) {
-
-            const uint64_t nr_bloku =
-                brudne_bloki[i];
-
-            uint64_t przesuniecie_lba = 0;
-
-            if (!mnoz_u64(
-                    nr_bloku,
-                    sektory_na_blok,
-                    &przesuniecie_lba)) {
-
-                sukces = false;
-                break;
-            }
-
-            if (nr_bloku < dysk_superblok->start_danych) {
-                uint64_t przesuniecie_bajtowe = 0;
-
-                if (!mnoz_u64(
-                        nr_bloku,
-                        static_cast<uint64_t>(
-                            PSF_ROZMIAR_BLOKU),
-                        &przesuniecie_bajtowe)) {
-
-                    sukces = false;
-                    break;
-                }
-
-                if (!zapisz_sektory_porcjami(
-                        BSP_START_LBA +
-                            przesuniecie_lba,
-                        sektory_na_blok,
-                        ram_dysk +
-                            przesuniecie_bajtowe)) {
-
-                    sukces = false;
-                    break;
-                }
-            } else {
-                for (size_t j = 0; j < POJEMNOSC_CACHE_BLOKOW; ++j) {
-                    if (wpisy_cache[j].nr_bloku == nr_bloku) {
-                        if (wpisy_cache[j].brudny) {
-                            if (!zapisz_sektory_porcjami(
-                                    BSP_START_LBA + przesuniecie_lba,
-                                    sektory_na_blok,
-                                    wpisy_cache[j].dane)) {
-                                sukces = false;
-                            } else {
-                                wpisy_cache[j].brudny = false;
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-        }
+    if (sukces && !kolejno) sukces = zapisz_metadane_brudne(true);
+    if (sukces) sukces = zapisz_dane_brudne();
+    if (sukces && kolejno) {
+        // Dane i tablice posrednie musza byc trwale przed wezlami, a wezly przed zwolnieniem blokow.
+        sukces = flush_etapu() && zapisz_metadane_brudne(false);
+        if (sukces && !bitmapa_zgodna())
+            sukces = flush_etapu() && bitmapa_na_dysk(false);
     }
 
     if (sukces) {
@@ -937,6 +930,7 @@ bool bsp_zapisz_zmiany() {
     }
     if (!sukces) zapis_trwaly_dozwolony = false;
     if (sukces) {
+        bitmapa_zapamietaj();
         wyczysc_liste_brudnych();
         for (size_t i = 0; i < POJEMNOSC_CACHE_BLOKOW; ++i) {
             wpisy_cache[i].brudny = false;
@@ -1023,7 +1017,11 @@ uint8_t* pobierz_blok(
     }
 
     if (wpisy_cache[victim].brudny && wpisy_cache[victim].nr_bloku != UINT64_MAX) {
-        if (nosnik_blokowy_dostepny && zapis_trwaly_dozwolony) {
+        if (kolejnosc_zapisu_wlaczona()) {
+            // Tablica posrednia lub katalog moze wskazywac nowe bloki: najpierw ich rezerwacja. Caly cache naraz, aby
+            // dlugi zapis nie wykonywal FLUSH dla kazdego bloku.
+            if (!bitmapa_na_dysk(true) || !zapisz_dane_brudne()) return nullptr;
+        } else if (nosnik_blokowy_dostepny && zapis_trwaly_dozwolony) {
             const uint64_t sektory_na_blok = static_cast<uint64_t>(PSF_ROZMIAR_BLOKU) / ROZMIAR_SEKTORA;
             const uint64_t lba = BSP_START_LBA + wpisy_cache[victim].nr_bloku * sektory_na_blok;
             if (!zapisz_sektory_porcjami(lba, sektory_na_blok, wpisy_cache[victim].dane)) {
@@ -1383,6 +1381,8 @@ uint64_t zaalokuj_wolny_blok_danych() {
 
                 continue;
             }
+            // Zwolniony, ale wezel na dysku moze go jeszcze wskazywac (kolejnosc trwalych zapisow).
+            if (kolejnosc_zapisu_wlaczona() && (bitmapa_trwala[id / 8] >> (id & 7) & 1)) continue;
 
             if (!ustaw_stan_bloku_danych(
                     id,
@@ -2703,7 +2703,10 @@ bool waliduj_katalog(
         }
     }
 
-    const_cast<wezel_indeksowy*>(w)->rozmiar_w_bajtach = znalezionych;
+    if (w->rozmiar_w_bajtach != znalezionych) {
+        const_cast<wezel_indeksowy*>(w)->rozmiar_w_bajtach = znalezionych;
+        oznacz_wezel_jako_brudny(id);
+    }
     return true;
 }
 
@@ -3171,14 +3174,15 @@ bool wczytaj_istniejacy_bsp2() {
     ostatni_szukany_blok_danych = 0;
 
     psf_gotowy = true;
+    bitmapa_zapamietaj();
+    // Naprawione wpisy katalogow zostaja na liscie zmian: bez ich zapisu psf_weryfikuj_dysk() odrzucalby kazdy start.
+    wyczysc_liste_brudnych();
 
     if (!waliduj_metadane()) {
         psf_gotowy = false;
         zapis_trwaly_dozwolony = false;
         return false;
     }
-
-    wyczysc_liste_brudnych();
 
     zapis_trwaly_dozwolony = true;
     ostatni_flush_ok = true;
@@ -3722,7 +3726,7 @@ bool psf_formatuj_instalacje_step(uint64_t* wykonane,bool* gotowe) {
 
     if(!Storage::flush(bsp_partycja))return false;
     ++format_instalacji_wykonane;
-    wyczysc_liste_brudnych();wyczysc_cache_blokow();ostatni_flush_ok=true;
+    wyczysc_liste_brudnych();wyczysc_cache_blokow();ostatni_flush_ok=true;bitmapa_zapamietaj();
     psf_gotowy=true;format_instalacji_trwa=false;format_instalacji_faza=3;
     if(wykonane)*wykonane=format_instalacji_wykonane;
     if(gotowe)*gotowe=true;
@@ -4082,72 +4086,6 @@ extern "C" bool bsp_wczytaj_obraz_bur(const char* sciezka, BurObrazPliku* out,
     }
     out->dane = obraz;
     return true;
-}
-
-extern "C" uint8_t* bsp_wczytaj_plik_do_pamieci(
-    const char* sciezka,
-    uint64_t* rozmiar_wyj
-) {
-    if (!rozmiar_wyj) {
-        return nullptr;
-    }
-
-    *rozmiar_wyj = 0;
-
-    if (!psf_gotowy ||
-        !sciezka) {
-
-        return nullptr;
-    }
-
-    BlokadaPSF blokada;
-
-    const uint64_t id =
-        rozwiaz_sciezke(
-            sciezka,
-            nullptr,
-            false
-        );
-
-    if (id == 0) {
-        wypisz_log("[LOADER-DBG] id is 0");
-        return nullptr;
-    }
-
-    wezel_indeksowy* w =
-        pobierz_wezel(id);
-
-    if (!w ||
-        w->typ != TYP_PLIK) {
-        wypisz_log("[LOADER-DBG] not file");
-        return nullptr;
-    }
-
-    if (w->rozmiar_w_bajtach == 0) {
-        wypisz_log("[LOADER-DBG] rsz is 0");
-        return nullptr;
-    }
-
-    if (w->rozmiar_w_bajtach > MAX_LOADER_BUF) {
-        wypisz_log("[LOADER-DBG] rsz > MAX_LOADER_BUF");
-        return nullptr;
-    }
-
-    const uint32_t rsz = static_cast<uint32_t>(w->rozmiar_w_bajtach);
-    uint32_t odczytano = 0;
-    if (!czytaj_fragment_pliku_wewn(sciezka, 0, reinterpret_cast<char*>(bufor_wymiany_plikow), rsz, &odczytano)) {
-        wypisz_log("[LOADER-DBG] czytaj_fragment_pliku fail");
-        *rozmiar_wyj = 0;
-        return nullptr;
-    }
-    if (odczytano != rsz) {
-        wypisz_log("[LOADER-DBG] odczytano != rsz");
-        *rozmiar_wyj = 0;
-        return nullptr;
-    }
-
-    *rozmiar_wyj = rsz;
-    return bufor_wymiany_plikow;
 }
 
 /* =========================================================================
@@ -4931,7 +4869,15 @@ extern "C" PsfMoveWynik psf_przenies_twor_wynik(const char* sciezka,const char* 
     auto* old_entries=pobierz_wpisy_katalogowe(old_slot.id_bloku_danych);
     if(!old_entries || old_slot.indeks_wpisu>=wpisow_katalogowych_na_blok())return PSF_MOVE_PREPARE_FAILED;
     const wpis_katalogowy saved_entry=old_entries[old_slot.indeks_wpisu];
-    const wezel_indeksowy saved_old=*stary,saved_new=*nowy;
+    // Wylaczny backup jednej operacji, pod istniejaca BlokadaPSF. Alokacja
+    // poprzedza pierwsza mutacje; RAII zwalnia takze po kazdym rollback/bledzie.
+    struct Backup { wezel_indeksowy old_inode, new_inode; };
+    struct Owner { Backup* p; ~Owner() { if(p) kfree(p); } };
+    Owner backup{static_cast<Backup*>(kmalloc(sizeof(Backup)))};
+    if(!backup.p)return PSF_MOVE_PREPARE_FAILED;
+    backup.p->old_inode=*stary;backup.p->new_inode=*nowy;
+    const auto& saved_old=backup.p->old_inode;
+    const auto& saved_new=backup.p->new_inode;
 #ifdef BURSZTYN_PSF_HOST_TEST
     if(move_failure_stage==1)return PSF_MOVE_PREPARE_FAILED;
 #endif

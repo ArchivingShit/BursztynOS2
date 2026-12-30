@@ -199,7 +199,7 @@ bool whole_file(const char* path,uint32_t size){
 // by range (outline payload is validated at first render) and calls `use`
 // while the table buffers are alive. Shared by catalog scans and install.
 template<class Use>
-bool with_large_face(const char* path,const TableDirectory& dir,uint32_t id,Use use){
+__attribute__((noinline)) bool with_large_face(const char* path,const TableDirectory& dir,uint32_t id,Use use){
   TableSlice slices[MaxTables];unsigned n=0;uint8_t* owned[MaxTables]{};unsigned owned_count=0;size_t budget=0;bool ok=true;
   for(unsigned t=0;t<dir.count&&ok;++t){
     const auto& r=dir.records[t];
@@ -216,11 +216,20 @@ bool with_large_face(const char* path,const TableDirectory& dir,uint32_t id,Use 
   for(unsigned k=0;k<owned_count;++k)delete[] owned[k];
   return ok;
 }
+/* Faza 4C-D: dwie wzajemnie wykluczajace sie galezie examine() sa osobnymi funkcjami noinline, a
+ * with_large_face() nie jest wchlaniana - katalogi tabel (776 B kazdy), Face i plasterki nie sumuja sie
+ * w jednej ramce (7600 B > 6144 B). Logika bez zmian. */
+__attribute__((noinline)) void examine_caly_plik(const char* path,unsigned directory,uint32_t size);
+__attribute__((noinline)) void examine_duzy_plik(const char* path,unsigned directory,uint32_t size);
 // Catalog entries for every usable face of one font file.
 void examine(const char* path,unsigned directory){
   uint32_t size=0;
   if(!pobierz_rozmiar_pliku(path,&size)||size<12||size>MaxFontFile){++resource_info.rejected;wypisz("[BSF] Rejected font; fallback retained.\n");return;}
-  if(whole_file(path,size)){
+  if(whole_file(path,size))examine_caly_plik(path,directory,size);
+  else examine_duzy_plik(path,directory,size);
+}
+void examine_caly_plik(const char* path,unsigned directory,uint32_t size){
+  {
     // BSF 2.1 path (whole file, full validation), extended to every face of
     // a small collection.
     uint32_t bytes=0;auto* p=read(path,bytes);bool any=false;
@@ -243,13 +252,19 @@ void examine(const char* path,unsigned directory){
     if(!any){if(!faces)++resource_info.rejected;wypisz("[BSF] Rejected font; fallback retained.\n");}
     delete[] p;return;
   }
+}
+void examine_duzy_plik(const char* path,unsigned directory,uint32_t size){
   PathReader pr{path};FileReader fr{path_read,&pr,size};
   unsigned faces=collection_faces(fr);
   if(!faces){++resource_info.rejected;wypisz("[BSF] Rejected font; fallback retained.\n");return;}
   uint8_t head[4]{};bool collection=read_range(path,0,4,head)&&head[0]=='t'&&head[1]=='t'&&head[2]=='c'&&head[3]=='f';
   // Collections and large files: metadata tables per face, outline payload
   // deferred to the first render (validated then).
-  TableDirectory previous[4];unsigned remembered=0;bool any=false;
+  // Cztery katalogi maja czas zycia jednej inspekcji, rowniez przez odczyty
+  // BWS. Nie sa wspolnym scratch ani trwalym elementem katalogu fontow.
+  auto* previous=new TableDirectory[4];
+  if(!previous){++resource_info.rejected;wypisz("[BSF] No memory for font inspection; fallback retained.\n");return;}
+  unsigned remembered=0;bool any=false;
   for(unsigned index=0;index<faces&&count<MaxFiles;++index){
     TableDirectory dir;
     if(!face_directory(fr,index,dir)){++resource_info.rejected;continue;}
@@ -270,6 +285,7 @@ void examine(const char* path,unsigned directory){
     });
     if(!ok)++resource_info.rejected;
   }
+  delete[] previous;
   if(!any)wypisz("[BSF] Rejected font; fallback retained.\n");
 }
 #if BURSZTYNDIAGGUIRUNTIME

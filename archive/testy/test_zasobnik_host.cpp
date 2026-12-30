@@ -252,8 +252,8 @@ static void powiadomienia() {
     CHECK(k.dodaj_aplikacji(6, "y", BWS_POW_INFO, "inny proces", 64, "", 160, 500) == BWS_ZAS_OK);
     CHECK(k.dodaj_aplikacji(5, "x", BWS_POW_INFO, "4", 64, "", 160, 200 + 30000) == BWS_ZAS_OK);   // 4. wpis procesu
     CHECK(k.dodaj_aplikacji(5, "x", BWS_POW_INFO, "5", 64, "", 160, 200 + 30001) == BWS_ZAS_LIMIT); // maks 4 w kolejce
-    k.posprzataj_proces(5);                                                           // nowy proces z tym PID: wlasny limit
-    CHECK(k.dodaj_aplikacji(5, "x", BWS_POW_INFO, "5", 64, "", 160, 200 + 30002) == BWS_ZAS_LIMIT); // wpisy wciaz w kolejce
+    k.posprzataj_proces(5); // usuwamy wpisy; limit pozostaje pomimo recyklingu PID
+    CHECK(k.dodaj_aplikacji(5, "x", BWS_POW_INFO, "5", 64, "", 160, 200 + 30002) == BWS_ZAS_OK); // wpisy starego procesu usuniete, zachowana kwota okna
     // ograniczona kolejka: systemowe zawsze wchodza (wypada najstarszy przeczytany, potem aplikacji)
     for (int i = 0; i < 40; ++i) CHECK(k.dodaj_systemowe(BWS_POW_OSTRZEZENIE, "zdarzenie", "", 1000 + i));
     CHECK(k.liczba() == BWS_POW_MAKS && k.nieprzeczytane() == BWS_POW_MAKS);
@@ -353,7 +353,7 @@ static void jadro() {
     CHECK(ZasobnikJadro::wynik_glosnosci(HDA_GLOSNOSC_OK) == BWS_ZAS_OK && ZasobnikJadro::wynik_glosnosci(HDA_GLOSNOSC_ZAJETE) == BWS_ZAS_ZAJETE &&
           ZasobnikJadro::wynik_glosnosci(HDA_GLOSNOSC_NIEOBSLUGIWANE) == BWS_ZAS_NIEOBSLUGIWANE);
     // ABI
-    CHECK(BWS_ZASOBNIK_STAN == 107 && BWS_ZASOBNIK_POLECENIE == 108 && BWS_POWIADOMIENIA == 109 && BWS_PIERWSZY_WOLNY == 112 && BWS_INFORMACJA_MAGAZYNU == 111);
+    CHECK(BWS_ZASOBNIK_STAN == 107 && BWS_ZASOBNIK_POLECENIE == 108 && BWS_POWIADOMIENIA == 109 && BWS_TARCZA_ZDARZENIA == 112 && BWS_PZB_POLITYKA_MIGAWKA == 113 && BWS_IPC_ODBIERZ_TOZSAMOSC == 114 && BWS_PZB_ZARZADZANIE == 115 && BWS_PZB_ZLECENIE_ZAKONCZ == 116 && BWS_TOZSAMOSC_OBRAZU == 117 && BWS_PIERWSZY_WOLNY == 118 && BWS_INFORMACJA_MAGAZYNU == 111);
     CHECK(sizeof(BwsZasobnikStanV1) % 8 == 0 && sizeof(BwsPowiadomieniaListaV1) == 24 + BWS_POW_MAKS * sizeof(BwsPowiadomienieV1));
 }
 
@@ -595,6 +595,32 @@ static void kontroler() {
     }
 }
 
+// A nested callback to ANOTHER controller must not share the in-flight response.
+static Kontroler* nested_controller=nullptr;
+static void* outer_list=nullptr;
+static unsigned list_mode=0;
+static uint64_t owned_response(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t){
+    if(nr==BWS_ZASOBNIK_STAN){auto& s=*reinterpret_cast<BwsZasobnikStanV1*>(a);s={};s.wersja=BWS_ZASOBNIK_V1;s.rozmiar=sizeof s;s.powiadomienia_generacja=42;return BWS_ZAS_OK;}
+    if(nr!=BWS_POWIADOMIENIA)return 0;
+    CHECK(a==BWS_POW_POL_POBIERZ && c==sizeof(BwsPowiadomieniaListaV1));
+    auto& l=*reinterpret_cast<BwsPowiadomieniaListaV1*>(b);
+    const auto* bytes=reinterpret_cast<const unsigned char*>(&l);for(size_t i=0;i<sizeof l;++i)CHECK(bytes[i]==0);
+    if(nested_controller){auto* next=nested_controller;nested_controller=nullptr;outer_list=&l;next->odswiez(1,true);CHECK(outer_list==&l);outer_list=nullptr;}
+    else CHECK(&l!=outer_list);
+    l.wersja=BWS_ZASOBNIK_V1;l.rozmiar=sizeof l;l.liczba=1;l.generacja=42;
+    memset(l.wpisy[0].tresc,'X',sizeof l.wpisy[0].tresc);
+    if(list_mode==1)return BWS_ZAS_ZLY_BUFOR;  // failed copy may leave partial data
+    if(list_mode==2)l.liczba=BWS_POW_MAKS+1;
+    return BWS_ZAS_OK;
+}
+static void ownership_cases(){
+    Kontroler a,b;a.bws=owned_response;b.bws=owned_response;nested_controller=&b;
+    a.odswiez(1,true);CHECK(a.dane.lista_ok && b.dane.lista_ok && a.dane.lista.liczba==1);
+    CHECK(a.dane.lista.wpisy[0].tresc[sizeof(a.dane.lista.wpisy[0].tresc)-1]==0);
+    for(unsigned mode:{1U,2U}){list_mode=mode;a.dane.lista_ok=false;a.odswiez(mode+1,true);CHECK(!a.dane.lista_ok && a.dane.lista.liczba==0);CHECK(b.dane.lista_ok && b.dane.lista.liczba==1);}
+    list_mode=0;
+}
+
 int main() {
     rejestr();
     uklad();
@@ -604,6 +630,7 @@ int main() {
     glosnosc();
     jadro();
     kontroler();
+    ownership_cases();
     std::printf("test-zasobnik-host: %u sprawdzen OK\n", checks);
     return 0;
 }

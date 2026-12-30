@@ -67,6 +67,8 @@ bool equal(const void*,const void*,size_t);
 bool plan(Device*,Layout*);
 bool gpt_read(Device*,Table*);
 bool gpt_write(Device*,const Layout&,const uint8_t uuid[16]);
+// GUID partycji zapisywany przez gpt_write/gpt_install_*: 0 = ESP, 1 = BSP2.
+void gpt_guid_partycji(const uint8_t dysk[16],unsigned indeks,uint8_t out[16]);
 struct GptInstallState {
     Device* device;
     Layout layout;
@@ -93,6 +95,7 @@ struct FatInstallState {
     uint32_t file_start[5];
     uint32_t file_clusters[5];
     uint32_t next_cluster;
+    uint32_t file_count;   // 5 = starszy uklad GRUB, 3 = natywny BPR
     uint32_t phase;
     uint32_t index;
     uint32_t file_index;
@@ -105,7 +108,31 @@ struct FatInstallState {
 };
 bool fat_install_start(const Partition&,BootFile efi,BootFile kernel,
                        BootFile config,FatInstallState*);
+// Natywny uklad ESP: \EFI\BOOT\BOOTX64.EFI (BPR), \EFI\BURSZTYN\BRB.CFG, \BOOT\JADRO_A.BIN. Zadnych plikow GRUB.
+bool fat_install_start_natywny(const Partition&,BootFile bpr,BootFile kernel,BootFile config,FatInstallState*);
+// ESP zapisana przez fat_install_start_natywny (jest BRB.CFG, nie ma GRUBENV).
+bool esp_natywny(const Partition&);
+// Stale obszary jader na natywnej ESP (docs/brb/bpr-native-ab-updates.md): sloty nie maja wspolnych sektorow danych, FAT
+// ani katalogu. Poczatki sa wielokrotnoscia 128 klastrow (jeden sektor FAT), rozmiar = limit jadra w BPR (64 MiB).
+constexpr uint32_t EspObszarKlastry = 16384;
+constexpr uint32_t EspObszarA = 16384, EspObszarB = 32768;
+// Uklad obslugujacy A/B: jadro slotu `aktywny` lezy w swoim obszarze. false takze dla starszej natywnej instalacji.
+bool esp_natywny_ab(const Partition&,uint8_t aktywny);
 bool fat_install_step(FatInstallState*);
+// Odczyt kontrolny natywnej ESP z dysku, niezaleznie od stanu zapisu: sciezki od katalogu glownego, obie kopie FAT,
+// pelny lancuch klastrow i kazdy bajt wobec zrodla. Po kazdym kroku dane/ile to bajty wlasnie odczytane z pliku `plik`.
+struct EspKontrola {
+    Partition partition;
+    BootFile files[3];         // kolejnosc: BPR, jadro, BRB.CFG
+    uint32_t fat_sectors, data_start, clusters;
+    uint32_t plik, klaster, pozycja;
+    uint64_t wykonane, razem;
+    uint32_t ile;
+    bool failed, complete;
+    uint8_t dane[4096], fat[512], fat2[512];
+};
+bool esp_kontrola_start(const Partition&,BootFile bpr,BootFile kernel,BootFile config,EspKontrola*);
+bool esp_kontrola_step(EspKontrola*);
 bool fat_install(const Partition&,BootFile efi,BootFile kernel,BootFile config);
 bool marker(const Partition&,const uint8_t uuid[16],uint64_t fs_bytes,bool complete);
 bool complete(const Partition&,const uint8_t uuid[16]);
@@ -136,6 +163,21 @@ constexpr uint64_t EspMinStartSector = ROZRUCH_ESP_MIN_START_LBA;
 bool esp_odczytaj_uklad(const Partition& esp, EspLayout* out);
 bool esp_zapisz_jadro_slotu(const Partition& esp, uint8_t slot, const uint8_t* dane, uint32_t rozmiar);
 bool esp_odczytaj_jadro_slotu(const Partition& esp, uint8_t slot, uint8_t* bufor, uint32_t maks_rozmiar, uint32_t* odczytano);
+// Jadro slotu bez bufora na caly plik (sterta jadra ma 16 MiB, z czego polowa bywa zajeta). Zapis: start, porcje po
+// wielokrotnosci 4 KiB (ostatnia dowolna), koniec. Blokada magazynu trwa tylko w trakcie wywolania, wiec miedzy porcjami
+// wolno czytac PSF (hierarchia blokad: PSF -> magazyn). Bez udanego `koniec` wpis katalogu slotu pozostaje dawny.
+struct EspZapisSlotu {
+    Partition esp; uint64_t dane_lba, wpis;
+    uint32_t rozmiar, zapisano, fat, klastry, start, wpis_poz;
+    uint8_t slot; bool natywna, otwarty;
+};
+bool esp_zapis_start(const Partition& esp, uint8_t slot, uint32_t rozmiar, EspZapisSlotu* s);
+bool esp_zapis_porcja(EspZapisSlotu* s, const uint8_t* dane, uint32_t ile);
+bool esp_zapis_koniec(EspZapisSlotu* s);
+typedef bool (*OdbiorPorcji)(void* ctx, const uint8_t* dane, uint32_t ile);   // porcje do 4 KiB, pod blokada magazynu
+bool esp_przejdz_jadro_slotu(const Partition& esp, uint8_t slot, uint32_t* rozmiar, OdbiorPorcji odbior, void* ctx);
+// Tylko natywna ESP: kopia jadra z drugiego slotu.
+bool esp_kopiuj_jadro_slotu(const Partition& esp, uint8_t cel);
 bool esp_zapisz_grubenv(const Partition& esp, const char* potwierdzony, const char* oczekujacy, uint32_t proby);
 bool esp_odczytaj_grubenv(const Partition& esp, char* potwierdzony, char* oczekujacy, uint32_t* proby);
 bool rozruch_zapisz_sektory(Device* d, const bursztyn_rozruch_stan* s);

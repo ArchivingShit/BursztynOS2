@@ -1,3 +1,4 @@
+#include "pzb_domeny.h"
 /*
  * Bursztyn OS - loader programow .bur
  *
@@ -14,6 +15,12 @@
 
 #include "loader.h"
 #include "podpis_paczki.h"
+#include "tozsamosc_systemowa.h"
+#include "tozsamosc_runtime.h"
+#ifndef BURSZTYN_LOADER_HOST_TEST
+#include "tozsamosc_loader.h"
+#include "tozsamosc_zaufanie.h"
+#endif
 #include "pzb.h"
 #include "uruchamianie_polityka.h"
 #include "pamiec.h"
@@ -28,6 +35,9 @@
 #include "scheduler.h"
 #include "fpu.h"
 #include "stos_jadra.h"
+#include "jadro/fs/wybor_slotu_procesu.h"
+#include "sprzatanie_procesu.h"
+namespace RezerwacjaTerminalna = SprzatanieProcesu::RezerwacjaTerminalna;
 #include "stack_protector.h"
 #include "bur_v2.h"
 #include "entropia.h"
@@ -59,14 +69,15 @@ extern bool skopiuj_string_z_uzytkownika(
 );
 
 /*
- * Opcjonalny hook VMM. Jezeli zostanie zaimplementowany, loader moze
- * calkowicie usunac niedokonczona przestrzen adresowa po bledzie.
- *
- * Bez tej funkcji loader porzuca niedokonczone PML4 zamiast ryzykowac
- * zwolnienie ramek nadal wskazywanych przez tablice stron.
+ * Faza 6-S.5a-LOADER-OWN-FIX (D-1): sprzatanie przestrzeni po bledzie uzywa SPRAWDZONEGO interfejsu VMM (wynik 0..4,
+ * pamiec.h; slaby symbol jak w scheduler.cpp). Brak symbolu NIE jest zniszczeniem (WYNIK_BRAK_HOOKA). Wrapper void
+ * ZniszczPrzestrzenAdresowaProcesu (vmm.cpp) pozostaje dla innych uzytkownikow; loader go nie uzywa.
  */
-extern "C" void ZniszczPrzestrzenAdresowaProcesu(void* pml4)
+extern "C" int VmmZniszczPrzestrzenProcesuSprawdzona(void* pml4)
     __attribute__((weak));
+/* scheduler.cpp: przejecie rezerwacji loadera jako rekordu terminalnego (istniejacy mechanizm BladTerminalny). */
+extern "C" bool scheduler_rezerwacja_loadera_terminalna(int pid, void* przestrzen, void* baza_stosu_jadra,
+                                                        int wynik_vmm, uint8_t etap_loadera);
 
 proces_t aktywny_proces;
 #endif // !BURSZTYN_LOADER_HOST_TEST
@@ -513,6 +524,10 @@ static void wyzeruj_znane_pola_procesu(
  * nie wystarcza. Wpis jest czyszczony przy rezerwacji slotu, wiec ponowne uzycie PID go nie dziedziczy.
  */
 static bool g_przegladarka_obrazow_zweryfikowana[MAKS_PROCESOW];
+static uint64_t g_tarcza_zweryfikowana[MAKS_PROCESOW]{};
+extern "C" bool loader_tarcza_zweryfikowana(uint32_t pid,uint64_t generacja){
+    return pid>0 && pid<MAKS_PROCESOW && generacja && g_tarcza_zweryfikowana[pid]==generacja;
+}
 
 extern "C" bool loader_przegladarka_obrazow_zweryfikowana(uint64_t pid) {
     return pid > 0 && pid < MAKS_PROCESOW && g_przegladarka_obrazow_zweryfikowana[pid];
@@ -561,20 +576,19 @@ static int zarezerwuj_slot_procesu(
         return -2;
     }
 
-    int pid = -1;
-
-    for (int i = 1; i < MAKS_PROCESOW; ++i) {
-        if (tablica_procesow[i].stan == PROCES_PUSTY) {
-            pid = i;
-            break;
-        }
-    }
+    /* VIRTIO-R: slot PUSTY z terminalnym stosem Ring 0 nie jest wybierany (wybor_slotu_procesu.h). */
+    const int pid = WyborSlotuProcesu::wybierz(
+        MAKS_PROCESOW,
+        [](int i) { return tablica_procesow[i].stan == PROCES_PUSTY; },
+        [](int i) { return stos_jadra_slot_terminalny(i); });
 
     if (pid >= 0) {
         proces_t& proces = tablica_procesow[pid];
 
         wyzeruj_znane_pola_procesu(proces);
         g_przegladarka_obrazow_zweryfikowana[pid] = false;
+        g_tarcza_zweryfikowana[pid]=0;
+        TozsamoscObrazu::tabela.usun(uint32_t(pid));
         fpu_reset_process(pid);
         argument_startowy_procesu[pid][0] = '\0';
         proces.pid = static_cast<uint64_t>(pid);
@@ -596,6 +610,7 @@ static int zarezerwuj_slot_procesu(
             __ATOMIC_RELEASE
         );
         /* Nowa tozsamosc (pid, generacja) i licznik CPU od zera - Menedzer zadan (BWS 103/104). */
+        PzbDomeny::usun(pid);
         scheduler_nowy_proces_w_slocie(pid);
     }
 
@@ -603,6 +618,57 @@ static int zarezerwuj_slot_procesu(
     przywroc_przerwania(stan);
     return pid;
 }
+
+#ifndef BURSZTYN_LOADER_HOST_TEST
+static TozsamoscLoader::OdczytWynik loader_wczytaj_sidecar_tozsamosci(
+    const char* sciezka, uint8_t* bufor, size_t pojemnosc, size_t* odczytano
+) {
+    if (odczytano) *odczytano = 0;
+    if (!sciezka || !bufor || pojemnosc < TozsamoscLoader::ROZMIAR_BUFORA_ODCZYTU) {
+        return TozsamoscLoader::OdczytWynik::BladIO;
+    }
+    psf_metadane meta{};
+    if (!pobierz_metadane_tworu(sciezka, &meta)) {
+        return TozsamoscLoader::OdczytWynik::BrakPliku;
+    }
+    if (meta.typ != TYP_PLIK) {
+        return TozsamoscLoader::OdczytWynik::NiePlik;
+    }
+    if (meta.rozmiar > TozsamoscProduktu::MAKS_DOKUMENT) {
+        return TozsamoscLoader::OdczytWynik::ZaDuzy;
+    }
+    uint32_t got = 0;
+    if (!czytaj_fragment_pliku(sciezka, 0, reinterpret_cast<char*>(bufor),
+                               static_cast<uint32_t>(pojemnosc), &got)) {
+        return TozsamoscLoader::OdczytWynik::BladIO;
+    }
+    if (got > TozsamoscProduktu::MAKS_DOKUMENT) {
+        return TozsamoscLoader::OdczytWynik::ZaDuzy;
+    }
+    if (static_cast<uint64_t>(got) != meta.rozmiar) {
+        return TozsamoscLoader::OdczytWynik::CzesciowyOdczyt;
+    }
+    if (odczytano) *odczytano = static_cast<size_t>(got);
+    return TozsamoscLoader::OdczytWynik::Ok;
+}
+
+__attribute__((noinline))
+static TozsamoscObrazu::ProduktV2 loader_zweryfikuj_tozsamosc_produktu(
+    const char* bezpieczna_sciezka,
+    const TozsamoscObrazu::Obraz& ident,
+    uint16_t actual_arch,
+    uint16_t actual_abi
+) {
+    const TozsamoscLoader::ZrodloOdlaczone io{
+        kmalloc,
+        kfree,
+        loader_wczytaj_sidecar_tozsamosci
+    };
+    return TozsamoscLoader::zweryfikuj_odlaczony(
+        bezpieczna_sciezka, ident, actual_arch, actual_abi,
+        TozsamoscZaufanie::domyslna(), io);
+}
+#endif
 
 static void zwolnij_rezerwacje_procesu(
     int pid
@@ -614,6 +680,9 @@ static void zwolnij_rezerwacje_procesu(
 
     proces_t& proces = tablica_procesow[pid];
 
+    PzbDomeny::usun(pid);
+    g_tarcza_zweryfikowana[pid]=0;
+    TozsamoscObrazu::tabela.usun(uint32_t(pid));
     wyzeruj_znane_pola_procesu(proces);
     argument_startowy_procesu[pid][0] = '\0';
 
@@ -867,8 +936,29 @@ extern "C" void bur_formatuj_blad(char* out, size_t cap, const char* path,
     };
     const auto& n = obraz.naglowek;
     const bool header = obraz.bajty_naglowka == sizeof(n);
-    const bool magic = obraz.bajty_naglowka >= 4 && n.magia[0] == 'B' &&
-        n.magia[1] == 'U' && n.magia[2] == 'R' && n.magia[3] == 0;
+    const bool bur = obraz.bajty_naglowka >= 4 && n.magia[0] == 'B' && n.magia[1] == 'U' && n.magia[2] == 'R';
+    const bool magic = bur && n.magia[3] == 0;
+    // Faza 4C-D: obraz BUR v2 ("BUR\x02") ma inny uklad naglowka - pola v1 bylyby blednie zinterpretowane.
+    const bool magic_v2 = bur && n.magia[3] == 0x02;
+    if (magic_v2) {
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&n);
+        auto le = [&](size_t off, size_t len) { uint64_t v = 0; for (size_t i = 0; i < len && off + i < sizeof(n); ++i) v |= uint64_t(b[off + i]) << (8 * i); return v; };
+        str("[BUR FAIL] path='");
+        for (size_t i = 0; path && path[i] && pos + 1 < cap; ++i) {
+            const unsigned char c = path[i];
+            out[pos++] = c < 32 || c == '\'' ? '?' : c;
+        }
+        out[pos] = 0;
+        str("' file="); num(obraz.rozmiar);
+        str(" max="); num(BUR_MAKS_ROZMIAR_PLIKU);
+        str(" magic=ok version=v2 header="); str(obraz.bajty_naglowka == sizeof(n) ? "complete" : "truncated");
+        str(" v2_wersja="); num(le(4, 2));
+        str(" v2_flagi=0x"); num(le(12, 4), 16);
+        str(" text_off=0x"); num(le(32, 8), 16);
+        str(" text_size="); num(le(40, 8));
+        str(" reason="); str(obraz.blad ? obraz.blad : "unspecified-launch-failure");
+        return;
+    }
     uint64_t data = 0, mapped = 0;
     if (header && n.dane_przesuniecie <= obraz.rozmiar) {
         data = obraz.rozmiar - n.dane_przesuniecie;
@@ -924,10 +1014,20 @@ static bool mapuj_segment_z_pliku(
      */
     const bool wykonuj = (flagi & FLAGA_ZAPIS) == 0;
 
+    /*
+     * Faza 4C-S2: ramka kodu pochodzi ze strefy kodu (stan INICJALIZACJA - zapis wylacznie przez alias nadzorcy
+     * RW+NX), jest pieczetowana (zadnego zapisywalnego aliasu) PRZED mapowaniem U+X; bez pieczeci VMM odrzuca
+     * mapowanie wykonywalne. Bledy: VmmZwolnijRamkeKodu (nigdy ZwolnijRamke dla ramki kodu).
+     */
+    auto zwolnij = [wykonuj](void* r) {
+        if (wykonuj) (void)VmmZwolnijRamkeKodu(r);
+        else ZwolnijRamke(r);
+    };
+
     uint64_t przesuniecie = 0;
 
     while (przesuniecie < rozmiar_w_pamieci) {
-        void* ramka = ZaalokujRamke();
+        void* ramka = wykonuj ? VmmZaalokujRamkeKodu() : ZaalokujRamke();
         if (!ramka) return false;
 
         const uint64_t pa = reinterpret_cast<uint64_t>(ramka);
@@ -939,7 +1039,7 @@ static bool mapuj_segment_z_pliku(
         );
 
         if (!cel) {
-            ZwolnijRamke(ramka);
+            zwolnij(ramka);
             return false;
         }
 
@@ -966,7 +1066,12 @@ static bool mapuj_segment_z_pliku(
         /*
          * Dane zapisujemy do fizycznej ramki PRZED mapowaniem.
          * Dzieki temu segment kodu mozna od razu zmapowac bez FLAGA_ZAPIS.
+         * Faza 4C-S2: po ostatnim zapisie - pieczec (W=0 aliasom HHDM/tozsamosci), dopiero potem U+X.
          */
+        if (wykonuj && !VmmZapieczetujRamkeKodu(ramka)) {
+            zwolnij(ramka);
+            return false;
+        }
         if (!VmmMapujNowaStroneWPrzestrzeniProcesu(
             pml4,
             reinterpret_cast<void*>(
@@ -974,7 +1079,7 @@ static bool mapuj_segment_z_pliku(
             ramka,
             (flagi & FLAGA_ZAPIS) != 0,
             wykonuj)) {
-            ZwolnijRamke(ramka);
+            zwolnij(ramka);
             return false;
         }
 
@@ -1044,20 +1149,73 @@ static void wyzeruj_rame_rejestrow(
     }
 }
 
-static void posprzataj_przestrzen_po_bledzie(
+/*
+ * LOADER-OWN-FIX (D-1): zniszczenie przestrzeni z JAWNYM wynikiem VmmZniszczPrzestrzenProcesuSprawdzona
+ * (0 zniszczona, 1 aktywna, 2 niepoprawna, 3 VMM niegotowy, 4 zatrzymana). Brak slabego symbolu -> WYNIK_BRAK_HOOKA
+ * (nierozstrzygniete, nigdy sukces). Wywolujacy zawsze przekazuje przestrzen utworzona w tym wywolaniu loadera.
+ */
+static int posprzataj_przestrzen_po_bledzie(
     void* pml4_procesu
 ) {
-    if (!pml4_procesu) return;
+    if (!pml4_procesu) return RezerwacjaTerminalna::WYNIK_BRAK_PRZESTRZENI;
+    if (!VmmZniszczPrzestrzenProcesuSprawdzona) return RezerwacjaTerminalna::WYNIK_BRAK_HOOKA;
+    return VmmZniszczPrzestrzenProcesuSprawdzona(pml4_procesu);
+}
 
-    /*
-     * Slaby symbol pozwala wdrozyc poprawne zwalnianie drzewa stron
-     * bez uzalezniania obecnej wersji loadera od nowego API VMM.
-     */
-    if (ZniszczPrzestrzenAdresowaProcesu) {
-        ZniszczPrzestrzenAdresowaProcesu(
-            pml4_procesu
-        );
+/*
+ * LOADER-OWN-FIX (D-1): wycofanie niepublikowanego procesu po bledzie, gdy przestrzen adresowa juz istnieje.
+ *   wynik 0  - dotychczasowe sprzatanie bez zmian: stos Ring 0 (rekord terminalny stosu przy odmowie PMM, slot stosu
+ *              pomijany przez WyborSlotuProcesu) i zwolnienie rezerwacji.
+ *   wynik != 0 - NIEUDANE SPRZATANIE NIE WYMAZUJE WLASNOSCI: rezerwacja NIE wraca do puli. Stos Ring 0 zwalniany
+ *              (sprawdzonym wariantem) tylko przy potwierdzonym stanie przestrzeni (4: zatrzymana, zarejestrowana,
+ *              nieaktywna); przy wyniku nierozstrzygnietym stos zostaje w rekordzie. Slot przechodzi w istniejacy stan
+ *              terminalny schedulera (KONCZACY + zasoby_do_zwolnienia.blad_terminalny) z PID, generacja, przestrzenia,
+ *              klasyfikacja i etapem bledu. Bez ponowien.
+ */
+static void zatrzymaj_rezerwacje_terminalnie(
+    int pid,
+    void* pml4_procesu,
+    void* baza_stosu_jadra,
+    int wynik,
+    uint8_t etap
+) {
+    if (pid <= 0 || pid >= MAKS_PROCESOW) return;
+
+    const StanPrzerwan stan = wylacz_przerwania();
+    zablokuj_loader();
+    argument_startowy_procesu[pid][0] = '\0';
+    /* Retencja dotyczy WYLACZNIE pamieci. Proces nigdy nie ruszy, a slot nie wroci do puli, wiec czlonkostwo w domenie
+     * PZB, delegacje i tozsamosc obrazu sa zwalniane tutaj - jak w zwolnij_rezerwacje_procesu i przy zwyklym
+     * zakonczeniu. Inaczej domena rodzica mialaby na stale martwego czlonka. Przed przejeciem: generacja bez zmian. */
+    PzbDomeny::usun(pid);
+    g_tarcza_zweryfikowana[pid] = 0;
+    TozsamoscObrazu::tabela.usun(uint32_t(pid));
+    const bool przejeta = scheduler_rezerwacja_loadera_terminalna(pid, pml4_procesu, baza_stosu_jadra, wynik, etap);
+    odblokuj_loader();
+    przywroc_przerwania(stan);
+
+    /* Fail-closed: bez przejecia slot pozostaje ZABLOKOWANY (niepublikowany, nieuruchamialny, nie PUSTY); scheduler
+     * zapisal wtedy tozsamosc nowego zasobu w polach tej rezerwacji (PID, generacja) - sciezka niedostepna przy
+     * poprawnym dzialaniu (raport LOADER-OWN-FIX). */
+    if (!przejeta) wypisz_log("[LOADER] BLAD: rezerwacja nieprzejeta terminalnie - slot pozostaje ZABLOKOWANY");
+}
+
+static void wycofaj_proces_po_bledzie(
+    int pid,
+    void* pml4_procesu,
+    uint64_t baza_stosu_jadra,
+    uint8_t etap
+) {
+    const int wynik = posprzataj_przestrzen_po_bledzie(pml4_procesu);
+    if (wynik == RezerwacjaTerminalna::WYNIK_ZNISZCZONA) {
+        stos_jadra_zwolnij(pid);
+        zwolnij_rezerwacje_procesu(pid);
+        return;
     }
+    bool stos_zwolniony = false;
+    if (RezerwacjaTerminalna::stos_mozna_zwolnic(wynik)) stos_zwolniony = stos_jadra_zwolnij_sprawdzone(pid);
+    zatrzymaj_rezerwacje_terminalnie(pid, pml4_procesu,
+        stos_zwolniony ? nullptr : reinterpret_cast<void*>(baza_stosu_jadra), wynik, etap);
 }
 
 } // namespace
@@ -1089,33 +1247,39 @@ struct ProbaUruchomienia {
 static bool mapuj_segment_v2(void* pml4, uint64_t va, uint64_t mem, const uint8_t* src,
     uint64_t bytes, uint64_t flags, const NaglowekBurV2& n,
     const BurV2Relokacja* reloc, uint64_t base, bool data_segment = false) {
+    // Faza 4C-S2: segment bez NX (tekst) - ramki strefy kodu, pieczec przed mapowaniem U+X (jak w BUR v1).
+    const bool kod = (flags & VMM_FLAGA_NX) == 0;
+    auto zwolnij = [kod](void* r) {
+        if (kod) (void)VmmZwolnijRamkeKodu(r);
+        else ZwolnijRamke(r);
+    };
     uint32_t next = 0;
     for (uint64_t off = 0; off < mem; off += 4096) {
-        void* frame = ZaalokujRamke();
+        void* frame = kod ? VmmZaalokujRamkeKodu() : ZaalokujRamke();
         if (!frame) return false;
         auto* dst = static_cast<uint8_t*>(FizycznyZakresDoWirtualnego(
             reinterpret_cast<uint64_t>(frame), 4096));
-        if (!dst) { ZwolnijRamke(frame); return false; }
+        if (!dst) { zwolnij(frame); return false; }
         for (uint64_t j = 0; j < 4096; ++j)
             dst[j] = off + j < bytes ? src[off+j] : 0;
         if (data_segment) while (next < n.reloc_liczba &&
             reloc[next].offset_w_obrazie < n.dane_rva + off + 4096) {
             uint64_t value = 0; size_t width = 0;
             if (bur_v2_oblicz_wartosc_relokacji(n, reloc[next], base, &value, &width) != BUR_V2_OK) {
-                ZwolnijRamke(frame); return false;
+                zwolnij(frame); return false;
             }
             const uint64_t in_page = reloc[next].offset_w_obrazie - n.dane_rva - off;
-            if (in_page > 4096 - width) { ZwolnijRamke(frame); return false; }
+            if (in_page > 4096 - width) { zwolnij(frame); return false; }
             for (size_t j = 0; j < width; ++j) dst[in_page+j] = value >> (8*j);
             ++next;
         }
+        if (kod && !VmmZapieczetujRamkeKodu(frame)) { zwolnij(frame); return false; }
         if (!VmmMapujStroneBurV2WPrzestrzeni(pml4, reinterpret_cast<void*>(va+off), frame, flags)) {
-            ZwolnijRamke(frame); return false;
+            zwolnij(frame); return false;
         }
     }
     return true;
 }
-
 
 static bool uruchom_program_z_pliku_impl(
     const char* sciezka_pliku,
@@ -1194,6 +1358,17 @@ static bool uruchom_program_z_pliku_impl(
         return false;
     }
 
+#ifndef BURSZTYN_LOADER_HOST_TEST
+    if(!wymagaj_wbudowanego || bzl_poziom!=PZB_ZAUFANE ||
+       !takie_same_sciezki(bezpieczna_sciezka,"/programy/tarcza.cebula/tarcza.bur"))
+        flagi_praw &= ~PRAWO_ZARZADZANIE_POLITYKA;
+    if (!PzbDomeny::inicjalizuj(pid, flagi_praw, bzl_poziom)) {
+        proba.obraz.blad = "no-policy-domain";
+        zwolnij_rezerwacje_procesu(pid);
+        return false;
+    }
+#endif
+
     /*
      * ASLR stosu: losujemy przesuniecie w dol od RING3_STACK_TOP.
      * Sol zawiera pid, wiec dwa procesy nigdy nie dostana identycznego
@@ -1231,6 +1406,7 @@ static bool uruchom_program_z_pliku_impl(
     const uint64_t rozmiar_pliku = proba.obraz.rozmiar;
     const uint8_t* bufor_pliku = proba.obraz.dane;
     const NaglowekBur& naglowek = proba.obraz.naglowek;
+    WeryfikacjaObrazu weryfikacja{bufor_pliku,rozmiar_pliku};
 
 #ifndef BURSZTYN_LOADER_HOST_TEST
     /*
@@ -1241,10 +1417,17 @@ static bool uruchom_program_z_pliku_impl(
      * sa zrodlem zaufania.
      */
     if (wymagaj_wbudowanego &&
-        !tozsamosc_systemowa_zweryfikuj(bezpieczna_sciezka, bufor_pliku, rozmiar_pliku)) {
+        !tozsamosc_systemowa_weryfikuj_kontekst(bezpieczna_sciezka, weryfikacja)) {
         proba.obraz.blad = "signature-system-identity-mismatch";
         zwolnij_rezerwacje_procesu(pid);
         return false;
+    }
+    if(wymagaj_wbudowanego && takie_same_sciezki(bezpieczna_sciezka,"/programy/tarcza.cebula/tarcza.bur")) {
+        // Podpis release potwierdza wydawcę bajtów, ale nie rolę produktu Tarcza.
+        // Zarządzanie dostaje tylko dokładny obraz przypisany tej roli w bieżącym jądrze.
+        if(weryfikacja.skrot()&&TozsamoscSystemowa::skrot_wbudowany_zgodny(
+            TozsamoscSystemowa::kWbudowaneSkroty,bezpieczna_sciezka,weryfikacja.sha256,rozmiar_pliku))
+            {g_tarcza_zweryfikowana[pid]=scheduler_generacja_procesu(pid);weryfikacja.wbudowany=true;}
     }
 #else
     (void)wymagaj_wbudowanego;
@@ -1268,10 +1451,14 @@ static bool uruchom_program_z_pliku_impl(
             zakres_sciezki_systemowej(bezpieczna_sciezka);
 
         if (!sciezka_systemowa || loader_wymaga_podpisu_wszystkiego()) {
-            const PodpisPaczkiWynik podpis = podpis_paczki_weryfikuj(
-                bezpieczna_sciezka, bufor_pliku, rozmiar_pliku);
+            const PodpisPaczkiWynik podpis = podpis_paczki_weryfikuj_kontekst(
+                bezpieczna_sciezka, weryfikacja);
 
+#ifndef BURSZTYN_LOADER_HOST_TEST
+            if (!TozsamoscLoader::wymaga_legacy_podpisu_ok(true, podpis == PodpisPaczkiWynik::Ok)) {
+#else
             if (podpis != PodpisPaczkiWynik::Ok) {
+#endif
                 proba.obraz.blad = podpis_paczki_blad(podpis);
                 zwolnij_rezerwacje_procesu(pid);
                 return false;
@@ -1282,7 +1469,7 @@ static bool uruchom_program_z_pliku_impl(
 #ifndef BURSZTYN_LOADER_HOST_TEST
     if (takie_same_sciezki(bezpieczna_sciezka, "/programy/przegladarka-obrazow.cebula/przegladarka-obrazow.bur")) {
         g_przegladarka_obrazow_zweryfikowana[pid] =
-            tozsamosc_systemowa_zweryfikuj(bezpieczna_sciezka, bufor_pliku, rozmiar_pliku);
+            tozsamosc_systemowa_weryfikuj_kontekst(bezpieczna_sciezka, weryfikacja);
     }
 #endif
 
@@ -1365,6 +1552,42 @@ static bool uruchom_program_z_pliku_impl(
         liczba_stron_stosu = n2.domyślne_strony_stosu;
         rozmiar_stosu = liczba_stron_stosu * 4096;
     }
+    // Inspekcja bajtow z TEGO SAMEGO prywatnego bufora oraz opcjonalna weryfikacja
+    // odlaczonego dokumentu <bur>.tozsamosc (B07) przed alokacja zasobow Ring 3.
+    // Blad opcjonalnej tozsamosci produktu nie zmienia istniejacych regul admission.
+    const uint64_t gen_przed_weryfikacja = scheduler_generacja_procesu(pid);
+    TozsamoscObrazu::Obraz ident{};
+    ident.rozmiar=rozmiar_pliku;ident.format_bur=v2?2:1;
+    ident.pochodzenie=zakres_sciezki_systemowej(bezpieczna_sciezka)
+        ?TozsamoscObrazu::ZAKRES_SYSTEMOWY:TozsamoscObrazu::POZA_ZAKRESEM_SYSTEMOWYM;
+    if(weryfikacja.skrot()) {
+        ident.stan=TozsamoscObrazu::USTALONA;ident.algorytm=TozsamoscObrazu::SHA256;
+        for(size_t i=0;i<32;++i)ident.sha256[i]=weryfikacja.sha256[i];
+    } else ident.stan=TozsamoscObrazu::BLAD_SKROTU;
+    ident.podpis=weryfikacja.podpis_sprawdzony
+        ?weryfikacja.wynik_podpisu==PodpisPaczkiWynik::Ok?TozsamoscObrazu::RELEASE_POPRAWNY:
+         uint32_t(weryfikacja.wynik_podpisu)+1U:TozsamoscObrazu::NIE_SPRAWDZANO;
+    ident.systemowa=weryfikacja.wbudowany?TozsamoscObrazu::WBUDOWANY_SKROT:
+        weryfikacja.systemowa_ok?TozsamoscObrazu::RELEASE_LOADER:TozsamoscObrazu::NIE_POTWIERDZONO;
+    if(wymagaj_wbudowanego&&weryfikacja.wbudowany)ident.rola=TozsamoscObrazu::KOMPONENT_WBUDOWANY;
+    if(loader_tarcza_zweryfikowana(uint32_t(pid),gen_przed_weryfikacja))
+        ident.rola=TozsamoscObrazu::TARCZA_DOKLADNY_OBRAZ;
+    TozsamoscObrazu::ProduktV2 produkt_ident{};
+#ifndef BURSZTYN_LOADER_HOST_TEST
+    {
+        const uint16_t actual_arch = v2 ? n2.architektura : BUR_V2_ARCH_X86_64;
+        const uint16_t actual_abi  = v2 ? n2.wersja_abi   : BUR_V2_ABI_BIEZACE;
+        produkt_ident = loader_zweryfikuj_tozsamosc_produktu(
+            bezpieczna_sciezka, ident, actual_arch, actual_abi);
+        // Po potencjalnym BURSZTYN_CRYPTO_YIELD ponownie sprawdz wlasciciela slotu.
+        const uint64_t gen_po = scheduler_generacja_procesu(pid);
+        const int stan_slotu = __atomic_load_n(&tablica_procesow[pid].stan, __ATOMIC_ACQUIRE);
+        if (!TozsamoscLoader::slot_nadal_wlascicielem(gen_przed_weryfikacja, gen_po, stan_slotu, PROCES_ZABLOKOWANY)) {
+            proba.obraz.blad = "launch-slot-changed-during-identity-verify";
+            return false;
+        }
+    }
+#endif
     const uint64_t entry = v2 ? layout.punkt_wejscia_va : naglowek.punkt_wejscia;
     const uint64_t stack_base = v2 ? layout.stos_dol : baza_stosu;
     g_baza_stosu_user[pid] = stack_base;
@@ -1528,12 +1751,8 @@ static bool uruchom_program_z_pliku_impl(
     }
 
     if (!mapowanie_ok) {
-        posprzataj_przestrzen_po_bledzie(
-            pml4_procesu
-        );
-
-        stos_jadra_zwolnij(pid);
-        zwolnij_rezerwacje_procesu(pid);
+        wycofaj_proces_po_bledzie(pid, pml4_procesu, baza_stosu_jadra,
+                                  RezerwacjaTerminalna::ETAP_MAPOWANIE);
         return false;
     }
 #if BURSZTYNDIAGTESTDZWIEKU
@@ -1571,11 +1790,8 @@ static bool uruchom_program_z_pliku_impl(
             pml4_procesu,
             &pml4_procesu_fiz)) {
         proba.obraz.blad = "process-cr3-translation-failed";
-        posprzataj_przestrzen_po_bledzie(
-            pml4_procesu
-        );
-        stos_jadra_zwolnij(pid);
-        zwolnij_rezerwacje_procesu(pid);
+        wycofaj_proces_po_bledzie(pid, pml4_procesu, baza_stosu_jadra,
+                                  RezerwacjaTerminalna::ETAP_CR3);
         return false;
     }
 
@@ -1591,7 +1807,11 @@ static bool uruchom_program_z_pliku_impl(
     proces.poziom_zaufania =
         bzl_poziom;
     proces.uprawnienia =
+#ifndef BURSZTYN_LOADER_HOST_TEST
+        PzbDomeny::efektywne(pid);
+#else
         flagi_praw;
+#endif
     proces.przestrzen_adresowa =
         pml4_procesu;
     proces.kernel_rsp =
@@ -1613,6 +1833,10 @@ static bool uruchom_program_z_pliku_impl(
 
     if (!kopiuj_argument_startowy(
             argument_startowy_procesu[pid], bezpieczny_argument)) {
+        /* Faza 4C-S2: porazka po zmapowaniu obrazu nie moze zostawic przestrzeni z zapieczetowanymi ramkami kodu. */
+        proba.obraz.blad = "start-argument-copy-failed";
+        wycofaj_proces_po_bledzie(pid, pml4_procesu, baza_stosu_jadra,
+                                  RezerwacjaTerminalna::ETAP_ARGUMENT);
         return false;
     }
 
@@ -1620,6 +1844,21 @@ static bool uruchom_program_z_pliku_impl(
 #if BURSZTYN_OTA_TRACE
         wypisz_log("[OTA TRACE] Loader mapped segments, entering Ring 3\n");
 #endif
+    }
+
+    // Ponowna kontrola generacji i stanu przed publikacja sidecara i PROCES_GOTOWY.
+    {
+        const uint64_t gen_pub = scheduler_generacja_procesu(pid);
+        const int stan_pub = __atomic_load_n(&proces.stan, __ATOMIC_ACQUIRE);
+#ifndef BURSZTYN_LOADER_HOST_TEST
+        if (!TozsamoscLoader::slot_nadal_wlascicielem(gen_przed_weryfikacja, gen_pub, stan_pub, PROCES_ZABLOKOWANY)) {
+#else
+        if (gen_pub == 0 || gen_pub != gen_przed_weryfikacja || stan_pub != PROCES_ZABLOKOWANY) {
+#endif
+            proba.obraz.blad = "launch-slot-changed-before-publish";
+            return false;
+        }
+        TozsamoscObrazu::tabela.zapisz_v2(uint32_t(pid), gen_pub, ident, produkt_ident);
     }
 
     /*
@@ -1735,6 +1974,22 @@ extern "C" int loader_przekaz_argument_uruchomionemu(
         if (proces.stan == PROCES_PUSTY || proces.stan == PROCES_KONCZACY)
             continue;
         if (takie_same_sciezki(proces.sciezka_pliku, sciezka_pliku)) {
+            // Obce argumenty nie sa protokolem sterowania infrastruktura PZB 0..3.
+            // Obecne programy tych poziomow nie obsluguja argumentow plikowych.
+            const auto* nadawca=PzbDomeny::tabela.proces({uint32_t(aktualny_pid),scheduler_generacja_procesu(aktualny_pid)});
+            const auto* odbiorca=PzbDomeny::tabela.proces({uint32_t(pid),scheduler_generacja_procesu(pid)});
+            if(aktualny_pid>0 && proces.poziom_zaufania<=PZB_ZAUFANE &&
+               (!nadawca||!odbiorca||nadawca->domena!=odbiorca->domena)) {znaleziony=-2;break;}
+            if (aktualny_pid>0 && !PzbDomeny::tabela.przekazanie_argumentu(
+                    {static_cast<uint32_t>(aktualny_pid),scheduler_generacja_procesu(aktualny_pid)},
+                    {static_cast<uint32_t>(pid),scheduler_generacja_procesu(pid)})) {
+                znaleziony = -2; break;
+            }
+            if(aktualny_pid>0 && !PzbDomeny::tabela.zarejestruj_delegacje(
+                    {uint32_t(aktualny_pid),scheduler_generacja_procesu(aktualny_pid)},
+                    {uint32_t(pid),scheduler_generacja_procesu(pid)},PzbDomeny::DOZWOLONE)){
+                znaleziony=-2;break;
+            }
             (void)kopiuj_argument_startowy(
                 argument_startowy_procesu[pid], kopia);
             znaleziony = pid;

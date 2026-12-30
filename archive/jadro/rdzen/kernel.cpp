@@ -1,9 +1,13 @@
+#include "jadro/gui/bezczynnosc.h"
 extern "C" unsigned char _binary_pcm440_bin_bz_start[], _binary_pcm440_bin_bz_end[], _binary_pcm660_bin_bz_start[], _binary_pcm660_bin_bz_end[];
 #include "powiadomienia_jadra.h"
+#include "kontrakt_pamieci.h"
 #include "galeria_pak.h"
 #include "galeria_kopiowanie.h"
 #include "jadro/gui/instalacja_plikow.h"
+#include "jadro/gui/plan_instalacji.h"
 extern "C" bool podpis_sha256(const uint8_t* dane, uint64_t rozmiar, uint8_t wynik[32]);
+extern "C" bool tozsamosc_systemowa_zweryfikuj(const char* sciezka, const uint8_t* dane, uint64_t rozmiar);
 #include "jadro/gui/display_mode_policy.h"
 #include "jadro/mm/zarezerwowane_va.h"
 #include "system_identity.h"
@@ -43,6 +47,71 @@ extern "C" void odblokuj_ekran();
 #include "katalogi_uzytkownika.h"
 #include "grafika.h"
 #include "loader.h"
+#ifndef BURSZTYN_DIAG_SHM_6S4
+#define BURSZTYN_DIAG_SHM_6S4 0
+#endif
+#if BURSZTYN_DIAG_SHM_6S4
+static volatile bool g_diag6s4_oczekuje = false;   // Faza 6-S.4, wylacznie wariant diagnostyczny
+#endif
+#if defined(BURSZTYN_TEST_WX) && BURSZTYN_TEST_WX
+extern "C" void vmm_test_tlb_4cd();          // Faza 4C-D, wylacznie wariant testowy (vmm.cpp)
+extern "C" void vmm_test_mutacja_4cd(int);
+#endif
+#if defined(BURSZTYN_TEST_WX) && BURSZTYN_TEST_WX && defined(BURSZTYN_TEST_4CS2) && BURSZTYN_TEST_4CS2
+/* Faza 4C-S2, WYLACZNIE wariant testowy: sondy ramek kodu, kontrole audytu globalnego, stres cyklu zycia (vmm.cpp). */
+#include "hpet.h"
+#include "pzb.h"
+#include "scheduler.h"
+extern "C" void vmm_test_4cs2_sondy();
+extern "C" void vmm_test_4cs2_audyt(int etap);
+extern "C" void vmm_test_4cs2_stat(const char* tekst);
+extern "C" void vmm_test_4cs2_audyt_kamien(const char* tekst);
+extern "C" int loader_ostatni_pid_uruchomiony(void);
+/* Stres wymaga dzialajacego planisty: "Pulpit gotowy" jest wypisywane w syscallu Menedzera Okien (Ring 0 bez
+ * wywlaszczania), wiec stres wykonuje petla PID 0 (bezczynny PID 0 = przelaczanie kontekstu i sprzatanie). */
+static volatile bool g_diag4cs2_stres_oczekuje = false;
+static void diag4cs2_spij_ms(uint64_t ms) {
+    const uint64_t t0 = czas_monotoniczny_ns();
+    while (czas_monotoniczny_ns() - t0 < ms * 1000000ULL) asm volatile("pause");
+}
+/* 20 cykli: trzy reprezentatywne aplikacje BUR v2 zywe jednoczesnie, potem WYMUSZONE zakonczenie (BWS 97 - sciezka
+ * scheduler_zazadaj_zakonczenia) i oczekiwanie na zniszczenie przestrzeni w kontekscie timera. Po kazdym cyklu bilans:
+ * ramki PMM, tablice stron, ramki zapieczetowane, regiony strefy, kwarantanna. */
+static void diag4cs2_stres() {
+    static const char* const aplikacje[3] = {"/programy/kalkulator.cebula/kalkulator.bur",
+                                             "/programy/notatnik.cebula/notatnik.bur",
+                                             "/programy/kalendarz.cebula/kalendarz.bur"};
+    const uint64_t przestrzenie0 = VmmDiagLiczbaPrzestrzeni();
+    for (int cykl = 1; cykl <= 20; ++cykl) {
+        int pid[3] = {0, 0, 0};
+        int uruchomione = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (bws_uruchom_program_z_pliku(aplikacje[i], PZB_UZYTKOWNIK, PRAWO_GUI, false)) {
+                pid[i] = loader_ostatni_pid_uruchomiony();
+                ++uruchomione;
+            }
+        }
+        diag4cs2_spij_ms(1500);
+        if (cykl == 3) vmm_test_4cs2_audyt_kamien("4CS2-STRES-ZYWE trzy aplikacje");
+        for (int i = 0; i < 3; ++i) if (pid[i] > 0) (void)scheduler_zazadaj_zakonczenia(pid[i]);
+        const uint64_t t0 = czas_monotoniczny_ns();
+        while (VmmDiagLiczbaPrzestrzeni() > przestrzenie0 && czas_monotoniczny_ns() - t0 < 15000000000ULL)
+            diag4cs2_spij_ms(50);
+        char tekst[64] = "STRES cykl=";
+        size_t n = 11;
+        if (cykl >= 10) tekst[n++] = char('0' + cykl / 10);
+        tekst[n++] = char('0' + cykl % 10);
+        const char* r = " uruchomione=";
+        while (*r) tekst[n++] = *r++;
+        tekst[n++] = char('0' + uruchomione);
+        const char* z = VmmDiagLiczbaPrzestrzeni() > przestrzenie0 ? " ZYWE-PO-LIMICIE" : " zniszczone";
+        while (*z) tekst[n++] = *z++;
+        tekst[n] = 0;
+        vmm_test_4cs2_stat(tekst);
+    }
+    vmm_test_4cs2_audyt_kamien("4CS2-STRES-KONIEC wszystkie zakonczone");
+}
+#endif
 #include "ahci.h"
 #include "instalator.h"
 #include "virtio_input_activation_diag.h"
@@ -56,6 +125,7 @@ extern "C" void odblokuj_ekran();
 #include "scheduler.h"
 #include "skladacz_obrazu.h"
 #include "gui_runtime_diag.h"
+#include "vmm_inicjalizacja.h"
 #include "acpi.h"
 #include "sterowniki/czas/hpet.h"
 #include "sterowniki/dzwiek/hda.h"
@@ -221,6 +291,8 @@ extern "C" uint8_t _binary_ikonki_plyta_winylowa_jpg_start[], _binary_ikonki_ply
 extern "C" uint8_t _binary_ikonki_app_shell_png_start[], _binary_ikonki_app_shell_png_end[];
 extern "C" uint8_t _binary_ikonki_app_tapety_png_start[], _binary_ikonki_app_tapety_png_end[];
 extern "C" uint8_t _binary_ikonki_app_ustawienia_ekranu_png_start[], _binary_ikonki_app_ustawienia_ekranu_png_end[];
+extern "C" uint8_t _binary_dane_programisci_programisci_txt_start[], _binary_dane_programisci_programisci_txt_end[];
+extern "C" uint8_t _binary_dane_testerzy_testerzy_txt_start[], _binary_dane_testerzy_testerzy_txt_end[];
 extern "C" uint8_t _binary_dane_sponsorze_mecenasi_txt_start[];
 extern "C" uint8_t _binary_dane_sponsorze_mecenasi_txt_end[];
 extern "C" uint8_t _binary_dane_sponsorze_sponsorzy_txt_start[];
@@ -275,6 +347,8 @@ extern "C" uint8_t _binary_aktualizacje_bin_bz_start[];
 extern "C" uint8_t _binary_aktualizacje_bin_bz_end[];
 
 extern "C" uint8_t _binary_diagnostyka_bin_bz_start[],_binary_diagnostyka_bin_bz_end[];
+extern "C" uint8_t _binary_tarcza_bin_bz_start[],_binary_tarcza_bin_bz_end[];
+extern "C" uint8_t _binary_ikonki_app_tarcza_png_start[],_binary_ikonki_app_tarcza_png_end[];
 extern "C" uint8_t _binary_menedzer_zadan_bin_bz_start[],_binary_menedzer_zadan_bin_bz_end[];
 extern "C" uint8_t _binary_kalendarz_bin_bz_start[],_binary_kalendarz_bin_bz_end[];
 extern "C" uint8_t _binary_grajek_bin_bz_start[],_binary_grajek_bin_bz_end[];
@@ -288,9 +362,6 @@ extern "C" uint8_t _binary_przegladarka_obrazow_bin_bz_end[];
 extern "C" uint8_t _binary_repro_bin_bz_start[];
 extern "C" uint8_t _binary_repro_bin_bz_end[];
 
-// Obrazy testowe pulpitu (test.bmp, test1.bmp) nie sa juz osadzane w jadrze:
-// przychodza jako moduly Multiboot2 (patrz jadro/rdzen/obrazy_startowe.h).
-#include "obrazy_startowe.h"
 
 extern "C" uint8_t _binary_obrazy_logo_png_start[];
 extern "C" uint8_t _binary_obrazy_logo_png_end[];
@@ -389,6 +460,34 @@ void zatrzymaj_start(const char* powod) {
 
     while (true)
         asm volatile("hlt");
+}
+
+/*
+ * Faza 6-S.5a-BOOT-SAFE (H1): zatrzymanie po porazce obowiazkowej inicjalizacji pamieci. Minimalny mechanizm:
+ * cli, ograniczone komunikaty WYLACZNIE przez port szeregowy (serial_wypisz: tylko outb, stale teksty z .rodata,
+ * bufor na stosie), petla hlt. Bez grafiki, sterty, diag_log, HHDM i dynamicznego magazynu diagnostycznego -
+ * kazdy z nich zalezy od podsystemu, ktory wlasnie zawiodl.
+ */
+[[noreturn]]
+static void zatrzymaj_start_pamieci(const VmmInicjalizacja::Wynik& w) {
+    asm volatile("cli" ::: "memory");
+    char liczba[19] = {'0', 'x'};
+    auto hex = [&](uint64_t v) {
+        for (int i = 0; i < 16; ++i) liczba[2 + i] = "0123456789ABCDEF"[(v >> (60 - 4 * i)) & 0xFU];
+        liczba[18] = 0;
+        return static_cast<const char*>(liczba);
+    };
+    serial_wypisz("\n[VMM] KRYTYCZNY BLAD INICJALIZACJI PAMIECI: etap=");
+    serial_wypisz(hex(static_cast<uint64_t>(w.etap)));
+    serial_wypisz(" kod=");
+    serial_wypisz(hex(w.kod));
+    serial_wypisz(" szczegol=");
+    serial_wypisz(hex(w.szczegol));
+    serial_wypisz("\n[VMM] ");
+    serial_wypisz(VmmInicjalizacja::opis_etapu(w.etap));
+    serial_wypisz("\n[KERNEL-PANIC] Start zatrzymany: VMM nie opublikowal gotowosci, podsystemy zalezne nie startuja.\n");
+    while (true)
+        asm volatile("cli; hlt" ::: "memory");
 }
 
 void przeladuj_cr3() {
@@ -648,24 +747,36 @@ bool ekran_aplikacja_instalacja_ok=false;
 bool tapety_aplikacja_instalacja_ok=false;
 // Kontrola plikow systemowych i diagnostyka bledow instalacji: wspolny modul jadra i testu hosta.
 using PlikKontrolny = InstalacjaPlikow::Kontrolny;
-uint32_t segmenty_kontrolne[InstalacjaPlikow::MAKS_SEGMENTOW]{};   // CRC-32 segmentow 64 KiB
+// Plan i dane kontrolne leza na stercie jadra i rosna z liczba plikow (plan_instalacji.h). Dla instalacji krokowej
+// cala pamiec jest przydzielana przed pierwszym zapisem na dysk (kernel_przygotuj_plan_instalacji).
+InstalacjaPlikow::Kolekcja<uint32_t> segmenty_kontrolne{};   // CRC-32 segmentow 64 KiB
 uint32_t liczba_segmentow_kontrolnych=0;
 InstalacjaPlikow::Diagnoza diagnoza_instalacji{};
 InstalacjaPlikow::Rejestr rejestr_pliku_instalacji{};
-constexpr unsigned MAKS_PLIKOW_KONTROLNYCH = 128;   // = MAKS_PLANOWANYCH_PLIKOW (96 -> 112 -> 128: Menedzer zadan)
-PlikKontrolny pliki_kontrolne[MAKS_PLIKOW_KONTROLNYCH]{};
+InstalacjaPlikow::Kolekcja<PlikKontrolny> pliki_kontrolne{};
 unsigned liczba_plikow_kontrolnych=0;
 // Kompresja blobow (2.2): data/koniec wskazuja skompresowany blob, a size
 // to rozmiar surowy; dane sa rozpakowywane dopiero przy zapisie pliku.
 struct PlanowanyPlik{char path[128];const char*data;uint32_t size;const uint8_t*koniec;bool skompresowany;
                      InstalacjaPlikow::Zrodlo zrodlo;};   // zrodlo: CRC bajtow w chwili planowania (male pliki surowe)
-constexpr unsigned MAKS_PLANOWANYCH_PLIKOW = 128;   // plik .bur + manifest na aplikacje, ikony, dane; bylo 96, potem 112
-PlanowanyPlik planowane_pliki[MAKS_PLANOWANYCH_PLIKOW]{};
+InstalacjaPlikow::Kolekcja<PlanowanyPlik> planowane_pliki{};
 unsigned planowane_liczba=0,planowane_indeks=0;
 size_t planowane_katalog_indeks=0;
 uint32_t planowane_offset=0;
 uint64_t planowane_bajty=0,planowane_bajty_razem=0;
 bool planowanie_instalacji=false,instalacja_krokowa=false;
+bool plan_sprawdzony=false;                // plan przeszedl pelna kontrole i ma przydzielona pamiec
+// Jeden bufor na najwiekszy rozpakowany plik, przydzielony w podgladzie: sluzy kolejno kontroli zrodel i SYSTEMFILES,
+// wiec po sformatowaniu dysku plan nie prosi juz o pamiec.
+InstalacjaPlikow::Kolekcja<uint8_t> bufor_rozpakowania{};
+uint8_t* planowane_surowe=nullptr;         // = bufor_rozpakowania.dane, gdy strumien biezacego pliku jest otwarty
+BlobZ::Strumien planowany_strumien;
+unsigned zrodla_indeks=0;                  // kontrola tresci zrodel przed pierwszym zapisem
+uint32_t zrodla_offset=0,zrodla_crc=~0U;
+uint64_t zrodla_bajty=0;
+bool zrodla_sprawdzone=false;
+unsigned planowane_surowe_indeks=0;
+void zamknij_surowe(){planowane_surowe=nullptr;}
 // Gorna granica ramek planowania (ramka kernel_instaluj_system_start): kazdy adres stosu ponizej niej, a powyzej
 // biezacego RSP, nalezy do ramki, ktora nie przetrwa do krokow zapisu. 0 = poza planowaniem.
 uintptr_t plan_granica_stosu=0;
@@ -715,6 +826,16 @@ void zglos_blad_instalacji(InstalacjaPlikow::Etap etap,InstalacjaPlikow::Przyczy
     InstalacjaPlikow::linia_logu(diagnoza_instalacji,linia,sizeof(linia));
     wypisz_log(linia);
 }
+// Blad planu: pierwsza przyczyna zostaje w diagnozie, reszta planu nie jest juz przyjmowana.
+bool odrzuc_plan(InstalacjaPlikow::Przyczyna przyczyna,const char* sciezka,uint64_t oczekiwano=0,uint64_t odczytano=0){
+    if(pliki_instalacja_ok)zglos_blad_instalacji(InstalacjaPlikow::Etap::Plan,przyczyna,sciezka,0,0,oczekiwano,odczytano);
+    pliki_instalacja_ok=false;return false;
+}
+// Wymaganego pliku nie da sie wziac do planu: instalator odrzuca caly plan zamiast pominac plik. Zwykly start: bez skutku.
+void blad_zrodla_planu(const char* sciezka){
+    if(planowanie_instalacji)(void)odrzuc_plan(InstalacjaPlikow::Przyczyna::BrakZrodla,sciezka);
+    else if(scisla_instalacja)pliki_instalacja_ok=false;
+}
 bool zapisz_plik_od_nowa_impl(const char* sciezka,
                          const char* dane,
                          uint32_t rozmiar) {
@@ -757,18 +878,22 @@ bool zapisz_plik_od_nowa_impl(const char* sciezka,
 // Wpis planu krokowego: zapamietywany jest tylko wskaznik `data`, wiec zrodlo musi zyc do konca SYSTEMFILES.
 // koniec != nullptr: skompresowany blob [data, koniec) z obrazu jadra, `size` = rozmiar po rozpakowaniu.
 bool planuj_plik(const char*path,const char*data,uint32_t size,const uint8_t*koniec){
-    if(!path||(size&&!data)||planowane_liczba>=MAKS_PLANOWANYCH_PLIKOW||planowane_bajty_razem>UINT64_MAX-size){
-        pliki_instalacja_ok=false;return false;
-    }
+    using P=InstalacjaPlikow::Przyczyna;
+    if(!pliki_instalacja_ok)return false;
+    if(!path||(size&&!data)||planowane_bajty_razem>UINT64_MAX-size)return odrzuc_plan(P::Nieobslugiwany,path);
+    if(InstalacjaPlikow::dlugosc_do(path,InstalacjaPlikow::MAKS_SCIEZKA)>=InstalacjaPlikow::MAKS_SCIEZKA)
+        return odrzuc_plan(P::Sciezka,path);
+    if(planowane_liczba>=InstalacjaPlikow::MAKS_PLIKOW_PLANU)
+        return odrzuc_plan(P::Limit,path,InstalacjaPlikow::MAKS_PLIKOW_PLANU,uint64_t(planowane_liczba)+1);
+    if(!planowane_pliki.zapewnij(planowane_liczba+1,InstalacjaPlikow::MAKS_PLIKOW_PLANU,InstalacjaPlikow::PRZYROST_PLANU))
+        return odrzuc_plan(P::Pamiec,path);
     const uint64_t bajty_zrodla=koniec?uint64_t(reinterpret_cast<uintptr_t>(koniec)-reinterpret_cast<uintptr_t>(data)):size;
     if(plan_granica_stosu&&InstalacjaPlikow::zakres_nachodzi(data,bajty_zrodla,biezacy_rsp(),plan_granica_stosu)){
         zglos_blad_instalacji(InstalacjaPlikow::Etap::Plan,InstalacjaPlikow::Przyczyna::ZrodloNietrwale,path,0,size);
         pliki_instalacja_ok=false;return false;
     }
-    auto&e=planowane_pliki[planowane_liczba];unsigned i=0;
-    for(;i+1<sizeof(e.path)&&path[i];++i){e.path[i]=path[i];}
-    e.path[i]=0;
-    if(path[i]){pliki_instalacja_ok=false;return false;}
+    auto&e=planowane_pliki[planowane_liczba];
+    InstalacjaPlikow::kopiuj(e.path,sizeof(e.path),path);
     ++planowane_liczba;
     e.data=data;e.size=size;e.koniec=koniec;e.skompresowany=koniec!=nullptr;planowane_bajty_razem+=size;
     e.zrodlo=koniec?InstalacjaPlikow::Zrodlo{0,false}:InstalacjaPlikow::migawka_zrodla(data,size);
@@ -777,9 +902,12 @@ bool planuj_plik(const char*path,const char*data,uint32_t size,const uint8_t*kon
 bool zapisz_plik_od_nowa(const char*path,const char*data,uint32_t size){
     if(planowanie_instalacji)return planuj_plik(path,data,size,nullptr);
     if(scisla_instalacja&&!pliki_instalacja_ok)return false;
+    // Miejsce na dane kontrolne przed zapisem: bez nich zapisanego pliku nie dalo by sie zweryfikowac.
+    if(scisla_instalacja&&!pliki_kontrolne.zapewnij(liczba_plikow_kontrolnych+1,InstalacjaPlikow::MAKS_PLIKOW_PLANU,
+                                                    InstalacjaPlikow::PRZYROST_PLANU)){pliki_instalacja_ok=false;return false;}
     bool ok=zapisz_plik_od_nowa_impl(path,data,size);
     if(scisla_instalacja){
-        if(!ok||liczba_plikow_kontrolnych>=MAKS_PLIKOW_KONTROLNYCH){pliki_instalacja_ok=false;return false;}
+        if(!ok){pliki_instalacja_ok=false;return false;}
         auto&e=pliki_kontrolne[liczba_plikow_kontrolnych++];e={};unsigned i=0;
         for(;i+1<sizeof(e.sciezka)&&path[i];++i){
             e.sciezka[i]=path[i];
@@ -817,7 +945,7 @@ bool zapisz_blob_bur(
     // Aplikacje wbudowane sa przechowywane w obrazie jadra skompresowane.
     if(BlobZ::czy_skompresowany(poczatek,koniec)){
         uint32_t n=0;
-        if(!BlobZ::rozmiar_surowy(poczatek,koniec,&n)||n<sizeof(NaglowekBur))return false;
+        if(!BlobZ::rozmiar_surowy(poczatek,koniec,&n)||n<sizeof(NaglowekBur)){blad_zrodla_planu(sciezka);return false;}
         if(planowanie_instalacji){
             // Plan zapamietuje tylko zrodlo; rozpakowanie nastapi przy zapisie.
             return planuj_plik(sciezka,reinterpret_cast<const char*>(poczatek),n,koniec);
@@ -835,6 +963,7 @@ bool zapisz_blob_bur(
             poczatek,
             koniec,
             &rozmiar)) {
+        blad_zrodla_planu(sciezka);
         return false;
     }
 
@@ -842,8 +971,10 @@ bool zapisz_blob_bur(
      * Minimalna kontrola chroni przed zapisaniem pustego/uszkodzonego
      * symbolu jako programu .bur.
      */
-    if (rozmiar < sizeof(NaglowekBur))
+    if (rozmiar < sizeof(NaglowekBur)) {
+        blad_zrodla_planu(sciezka);
         return false;
+    }
 
     return zapisz_plik_od_nowa(
         sciezka,
@@ -887,7 +1018,8 @@ bool instaluj_paczke(
             sciezka_programu,
             blob_start,
             blob_end)) {
-        (void)usun_twor(
+        // Planowanie niczego nie zapisalo; usuniecie skasowaloby manifest dzialajacego systemu live.
+        if (!planowanie_instalacji) (void)usun_twor(
             sciezka_manifestu);
         wypisz_log("[BSP-BLAD] instaluj_paczke: zapis programu nieudany");
         wypisz_log(sciezka_programu);
@@ -1323,7 +1455,7 @@ void importuj_galerie_z_modulu(uint64_t mbi) {
     }
     GaleriaPak::Kopiarka kop;
     kop.start(g->dane, g->wpisy, g->liczba, galeria_io(), kolejnosc);
-    while (kop.krok(PORCJA) == GaleriaPak::Krok::Dalej) {}
+    while (kop.krok(PORCJA) == GaleriaPak::Krok::Dalej) powitanie_punkt_startu(); // nieblokujacy punkt kontrolny
     nowe = kop.zainstalowane; pominiete = kop.pominiete; bledne = kop.bledne;
     if (bledne) wypisz_log("[GALERIA] czesc wpisow nie zostala zapisana (brak miejsca w RAM-dysku, CRC albo nazwa).");
     (void)psf_flush_cache();
@@ -1405,7 +1537,7 @@ void importuj_muzyke_z_modulu(uint64_t mbi) {
     GaleriaPak::Kopiarka kop;
     kop.start(g->dane, g->wpisy, g->liczba, io, kolejnosc, GaleriaPak::KATALOG_MUZYKI, GaleriaPak::NAZWA_TMP_MUZYKI);
     constexpr uint32_t PORCJA = 192U * 1024U;
-    while (kop.krok(PORCJA) == GaleriaPak::Krok::Dalej) {}
+    while (kop.krok(PORCJA) == GaleriaPak::Krok::Dalej) powitanie_punkt_startu(); // nieblokujacy punkt kontrolny
     (void)psf_flush_cache();
     galeria_log_liczba("[MUZYKA] utwory zaimportowane: ", kop.zainstalowane);
     galeria_log_liczba("[MUZYKA] utwory pominiete (istnieja): ", kop.pominiete);
@@ -1421,19 +1553,70 @@ void importuj_muzyke_z_modulu(uint64_t mbi) {
  */
 GaleriaPak::Kopiarka g_galeria_kop;
 bool g_galeria_kop_aktywna = false;
+bool g_galeria_zaplanowana = false;      // galeria jest na nosniku i miesci sie obok systemu
+char opis_galerii[256]{};                // komunikat dla instalatora, do 2 wierszy
+
+// Podglad instalacji: galeria miesci sie w calosci (bloki i wezly BSP2) albo jest pomijana z komunikatem.
+void galeria_zaplanuj(uint64_t mbi, const InstalacjaPlikow::Zasoby& potrzebne, uint64_t sektory) {
+    using P = InstalacjaPlikow::Przyczyna;
+    g_galeria_zaplanowana = false; opis_galerii[0] = '\0';
+    ModulMB2 mod{};
+    if (!znajdz_modul_mb2(mbi, "zdjecia.pak", &mod)) return;
+    InstalacjaPlikow::Pisarz w(opis_galerii, sizeof(opis_galerii));
+    InstalacjaPlikow::Zasoby partycja{};
+    if (!galeria_otworz_modul(mbi, &g_galeria_modul) || !InstalacjaPlikow::zasoby_partycji(sektory, &partycja)) {
+        w.t("Galeria zdjęć nie zostanie zainstalowana: pakiet zdjęć jest uszkodzony.\nSystem zostanie zainstalowany bez niej.");
+        return;
+    }
+    const uint32_t n = g_galeria_modul.liczba;
+    const uint64_t mib = 1024u * 1024u;
+    uint64_t ile = 0, jest = 0, suma = 0;
+    const P p = InstalacjaPlikow::miejsce_na_galerie(potrzebne, InstalacjaPlikow::zasoby_galerii(g_galeria_modul.wpisy, n),
+                                                     partycja, &ile, &jest);
+    if (p == P::Brak) {
+        for (uint32_t i = 0; i < n; ++i) suma += g_galeria_modul.wpisy[i].rozmiar;
+        w.t("Galeria zdjęć zostanie zainstalowana. Liczba zdjęć: "); w.u(n);
+        w.t(", "); w.u((suma + mib - 1) / mib); w.t(" MiB.");
+        g_galeria_zaplanowana = true;
+    } else {
+        w.t("Galeria zdjęć nie zostanie zainstalowana: ");
+        if (p == P::BrakMiejsca) {
+            w.t("za mało miejsca (potrzeba "); w.u((ile + mib - 1) / mib); w.t(" MiB, wolne "); w.u(jest / mib); w.t(" MiB).");
+        } else {
+            w.t("za dużo plików dla dysku (potrzeba "); w.u(ile); w.t(", limit "); w.u(jest); w.t(").");
+        }
+        w.t("\nSystem zostanie zainstalowany bez niej.");
+    }
+    wypisz_log(g_galeria_zaplanowana ? "[INSTALL] galeria: zaplanowana" : "[INSTALL] galeria: pominieta przed zapisem");
+}
+void galeria_opisz_wynik(bool blad_zapisu) {
+    InstalacjaPlikow::Pisarz w(opis_galerii, sizeof(opis_galerii));
+    const auto& k = g_galeria_kop;
+    const uint32_t gotowe = k.zainstalowane + k.pominiete;
+    w.t("Zainstalowane zdjęcia galerii: "); w.u(gotowe); w.t(" z "); w.u(k.liczba); w.t(".");
+    if (blad_zapisu) w.t("\nKopiowanie galerii przerwał błąd zapisu. System jest zainstalowany.");
+    else if (gotowe != k.liczba) {
+        w.t("\nPominięto: uszkodzone lub błędne "); w.u(k.bledne); w.t(", bez miejsca "); w.u(k.bez_miejsca); w.t(".");
+    }
+}
 
 bool galeria_inst_start(uint64_t mbi, uint64_t* razem) {
     g_galeria_kop_aktywna = false;
     if (razem) *razem = 0;
+    if (!g_galeria_zaplanowana) return false;                 // brak galerii albo brak miejsca: komunikat z podgladu
     GaleriaModul* g = &g_galeria_modul;
-    if (!galeria_otworz_modul(mbi, g)) return false;          // brak modulu = brak galerii, nie blad instalacji
+    if (!galeria_otworz_modul(mbi, g)) return false;
     PsfStanStartu stan{};
     (void)zapewnij_katalog_startowy("/dane", &stan);
     if (!zapewnij_katalog_startowy("/dane/zdjecia", &stan)) return false;
     uint64_t suma = 0;
     for (uint32_t i = 0; i < g->liczba; ++i) suma += g->wpisy[i].rozmiar;
     if (razem) *razem = suma;
-    g_galeria_kop.start(g->dane, g->wpisy, g->liczba, galeria_io());
+    // Druga granica przy zapisie: zdjecie, po ktorym zabrakloby rezerwy na pliki stanu, jest pomijane.
+    GaleriaPak::Io io = galeria_io();
+    io.wolne = []() -> uint64_t { return psf_wolne_bajty(); };
+    io.rezerwa = uint64_t(InstalacjaPlikow::BLOKI_REZERWY) * InstalacjaPlikow::BLOK;
+    g_galeria_kop.start(g->dane, g->wpisy, g->liczba, io);
     g_galeria_kop_aktywna = true;
     return true;
 }
@@ -1449,6 +1632,7 @@ void galeria_inst_step(uint64_t* wykonane, bool* gotowe) {
     galeria_log_liczba("[INSTALL] galeria: zainstalowane=", g_galeria_kop.zainstalowane);
     galeria_log_liczba("[INSTALL] galeria: pominiete=", g_galeria_kop.pominiete);
     if (g_galeria_kop.bledne) galeria_log_liczba("[INSTALL] galeria: bledne=", g_galeria_kop.bledne);
+    galeria_opisz_wynik(k == GaleriaPak::Krok::KoniecBlad);
     g_galeria_kop_aktywna = false;
     if (gotowe) *gotowe = true;
 }
@@ -1474,7 +1658,7 @@ void instaluj_wbudowane_programy() {
     if(znajdz_modul_mb2(g_multiboot_info_ptr,"bsf-settings",&settings_payload)&&tekst_rowny(settings_payload.cmdline,"bsf-settings")&&settings_payload.rozmiar<=512*1024){
 
         (void)instaluj_paczke("/programy/ustawienia.cebula/opis.aplikacji",SETTINGS_MANIFEST,"/programy/ustawienia.cebula/ustawienia.bur",reinterpret_cast<const uint8_t*>(uintptr_t(settings_payload.start)),reinterpret_cast<const uint8_t*>(uintptr_t(settings_payload.koniec)));
-    }else{wypisz_log("[BSF] Settings payload unavailable; desktop bitmap fallback remains available.");if(scisla_instalacja||planowanie_instalacji)pliki_instalacja_ok=false;}
+    }else{wypisz_log("[BSF] Settings payload unavailable; desktop bitmap fallback remains available.");blad_zrodla_planu("/programy/ustawienia.cebula/ustawienia.bur");}
     static const char MANIFEST_PRZEGLADARKI[] =
         "nazwa = \"Husarz\"\n"
         "autor = \"Programista Art\"\n"
@@ -1658,6 +1842,13 @@ void instaluj_wbudowane_programy() {
 
     /* Prawa NIE pochodza z manifestu: jadro nadaje je z tabeli aplikacji systemowych (uruchamianie_polityka.h)
      * po weryfikacji wbudowanej sumy SHA-256; manifest opisuje tylko paczke. */
+    static const char MANIFEST_TARCZA[] =
+        "nazwa = \"Bursztynowa Tarcza\"\n"
+        "autor = \"Bursztyn OS\"\n"
+        "wersja = \"1.0\"\n"
+        "poziom_zaufania = 3\n"
+        "plik_startowy = \"tarcza.bur\"\n"
+        "uprawnienia = [\"okna\", \"pliki_czytaj\"]\n";
     static const char MANIFEST_MENEDZER_ZADAN[] =
         "nazwa = \"Menedżer zadań\"\n"
         "autor = \"Bursztyn OS\"\n"
@@ -1725,6 +1916,7 @@ void instaluj_wbudowane_programy() {
             reinterpret_cast<const char*>(_binary_cytaty_txt_start),
             cytaty_rozmiar)) {
         wypisz_log("[BSP-BLAD] Nie mozna zainstalowac /cytaty.txt.");
+        blad_zrodla_planu("/cytaty.txt");
     } else {
         wypisz_log("[BSP] /cytaty.txt zainstalowany.");
     }
@@ -1735,7 +1927,7 @@ void instaluj_wbudowane_programy() {
        !zapisz_plik_od_nowa("/dane/sponsorze/sponsorzy",
         reinterpret_cast<const char*>(_binary_dane_sponsorze_sponsorzy_start),sponsorzy_rozmiar)) {
         wypisz_log("[BSP-BLAD] Nie mozna zainstalowac listy sponsorow.");
-        if(scisla_instalacja) pliki_instalacja_ok=false;
+        blad_zrodla_planu("/dane/sponsorze/sponsorzy");
     }
 
     // The same embedded byte streams populate live PSF and the installed PSF.
@@ -1769,6 +1961,7 @@ void instaluj_wbudowane_programy() {
         {"/ikonki/app_shell.png",_binary_ikonki_app_shell_png_start,_binary_ikonki_app_shell_png_end},
         {"/ikonki/app_tapety.png",_binary_ikonki_app_tapety_png_start,_binary_ikonki_app_tapety_png_end},
         {"/ikonki/app_ustawienia_ekranu.png",_binary_ikonki_app_ustawienia_ekranu_png_start,_binary_ikonki_app_ustawienia_ekranu_png_end},
+        {"/ikonki/app_tarcza.png",_binary_ikonki_app_tarcza_png_start,_binary_ikonki_app_tarcza_png_end},
         {"/ikonki/app_menedzer_zadan.png",_binary_ikonki_app_menedzer_zadan_png_start,_binary_ikonki_app_menedzer_zadan_png_end},
         {"/ikonki/app_kalendarz.png",_binary_ikonki_app_kalendarz_png_start,_binary_ikonki_app_kalendarz_png_end},
         {"/ikonki/app_grajek.png",_binary_ikonki_app_grajek_png_start,_binary_ikonki_app_grajek_png_end},
@@ -1798,13 +1991,14 @@ void instaluj_wbudowane_programy() {
         if(!pobierz_rozmiar_bloba(asset.start,asset.end,&bytes)||bytes>256U*1024U||
            !zapisz_plik_od_nowa(asset.path,reinterpret_cast<const char*>(asset.start),bytes)){
             wypisz_log("[IKONKI] Nie zapisano ikony UI.");
-            if(scisla_instalacja)pliki_instalacja_ok=false;
+            blad_zrodla_planu(asset.path);
         }
     }
 
     // Plain support data follows the same live/installed PSF file plan.
     struct SupportAsset {const char* path;const uint8_t* start;const uint8_t* end;};
     const SupportAsset support_assets[]={
+        {"/dane/programisci/programisci.txt",_binary_dane_programisci_programisci_txt_start,_binary_dane_programisci_programisci_txt_end},
         {"/dane/sponsorze/mecenasi.txt",_binary_dane_sponsorze_mecenasi_txt_start,_binary_dane_sponsorze_mecenasi_txt_end},
         {"/dane/sponsorze/sponsorzy.txt",_binary_dane_sponsorze_sponsorzy_txt_start,_binary_dane_sponsorze_sponsorzy_txt_end},
         {"/dane/sponsorze/wkladtworczy.txt",_binary_dane_sponsorze_wkladtworczy_txt_start,_binary_dane_sponsorze_wkladtworczy_txt_end},
@@ -1815,144 +2009,12 @@ void instaluj_wbudowane_programy() {
             wypisz_log("[WSPARCIE] Nie zapisano opcjonalnego pliku danych.");
     }
 
-    //testowy obrazek test.bmp + test1.bmp - diagnostyka i atomowość
-#if BURSZTYN_TESTY_PSF
-    auto log_u32 = [](const char* pref, uint32_t v){
-        char buf[96]={0};
-        size_t p=0;
-        while(pref[p] && p<80){buf[p]=pref[p];p++;}
-        // dec
-        char tmp[12]={0};
-        int n=0;
-        if(v==0) tmp[n++]='0';
-        else {char rev[12];int r=0;uint32_t t=v;while(t){rev[r++]='0'+t%10;t/=10;}while(r--) tmp[n++]=rev[r];}
-        tmp[n]='\0';
-        size_t i=0;
-        while(tmp[i] && p<95){buf[p++]=tmp[i++];}
-        buf[p]='\0';
-        wypisz_log(buf);
-    };
-#endif
-    // helper lambda do instalacji z diagnostyka i read-back
-    auto instaluj_bmp = [&](const char* sciezka, const uint8_t* blob, uint32_t sz, const char* tag){
-#if BURSZTYN_TESTY_PSF
-        // usun
-        bool usun = usun_twor(sciezka);
-        (void)usun;
-        // utworz
-        bool ut = utworz_plik(sciezka);
-        {
-            char b[96]={0};
-            const char* pre="[BSP-TEST] utworz_plik ";
-            size_t p=0; while(pre[p]){b[p]=pre[p];p++;} size_t i=0; while(sciezka[i] && p<80){b[p++]=sciezka[i++];} b[p++]='='; b[p++]=' '; const char* s=ut?"OK":"FAIL"; size_t j=0; while(s[j]&&p<95) b[p++]=s[j++]; b[p]='\0'; wypisz_log(b);
-        }
-        if(!ut){
-            wypisz_log("[BSP-TEST] utworz_plik FAIL - przerywam");
-            return;
-        }
-        bool zap = zapisz_do_pliku(sciezka, reinterpret_cast<const char*>(blob), sz);
-        {
-            char b[96]={0};
-            const char* pre="[BSP-TEST] zapisz_do_pliku ";
-            size_t p=0; while(pre[p]){b[p]=pre[p];p++;} size_t i=0; while(sciezka[i] && p<70){b[p++]=sciezka[i++];} b[p++]='='; b[p++]=' '; const char* s=zap?"OK":"FAIL"; size_t j=0; while(s[j]&&p<95) b[p++]=s[j++]; b[p]='\0'; wypisz_log(b);
-        }
-        if(!zap){
-            wypisz_log("[BSP-TEST] zapisz FAIL -> usuwam niekompletny plik");
-            (void)usun_twor(sciezka);
-            return;
-        }
-        wypisz_log("[BSP-TEST] instalacja OK");
-        // read-back
-        uint32_t psf_sz = 0;
-        psf_sz = rozmiar_pliku(sciezka);
-        log_u32("[BSP-TEST] rozmiar w PSF = ", psf_sz);
-        if(psf_sz != sz){
-            wypisz_log("[BSP-TEST] mismatch rozmiar PSF vs blob");
-        } else {
-            wypisz_log("[BSP-TEST] rozmiar PSF OK");
-        }
-        if(psf_sz>0){
-            char hdr[64]={0};
-            bool rh = czytaj_z_pliku(sciezka, hdr, 64);
-            bool ok=true;
-            if(rh){
-                for(int i=0;i<64 && i<(int)sz;i++) if((uint8_t)hdr[i] != blob[i]){ok=false;break;}
-            } else ok=false;
-            wypisz_log(ok?"[BSP-TEST] pierwsze 64B OK":"[BSP-TEST] mismatch pierwsze 64B");
-            if(rh && (uint8_t)hdr[0]==0x42 && (uint8_t)hdr[1]==0x4D) wypisz_log("[BSP-TEST] BM OK");
-            else wypisz_log("[BSP-TEST] BM FAIL");
-            // pełne byte-for-byte
-            if(psf_sz==sz && rh && ok){
-                bool full_ok=true;
-                uint32_t mismatch_off=0;
-                if(sz <= 1024*1024){
-                    char* all = static_cast<char*>(kmalloc(sz));
-                    if(all && czytaj_z_pliku(sciezka, all, sz)){
-                        for(uint32_t i=0;i<sz;i++) if((uint8_t)all[i]!=blob[i]){full_ok=false; mismatch_off=i; break;}
-                    } else full_ok=false;
-                    if(all) kfree(all);
-                } else {
-                    full_ok=true;
-                }
-                if(full_ok) wypisz_log("[BSP-TEST] byte-for-byte PASS");
-                else {
-                    char m[64]={0};
-                    const char* pre="[BSP-TEST] mismatch offset=";
-                    size_t p=0; while(pre[p]){m[p]=pre[p];p++;}
-                    char tmp2[12]={0}; int n=0; uint32_t v=mismatch_off;
-                    if(v==0) tmp2[n++]='0';
-                    else {char rev[12];int r=0;uint32_t t=v;while(t){rev[r++]='0'+t%10;t/=10;}while(r--) tmp2[n++]=rev[r];}
-                    size_t i=0; while(tmp2[i]&&p<60) m[p++]=tmp2[i++];
-                    m[p]='\0';
-                    wypisz_log(m);
-                }
-            }
-        }
-#else
-        (void)zapisz_plik_od_nowa(
-            sciezka,
-            reinterpret_cast<const char*>(blob),
-            sz);
-#endif
-        (void)tag;
-    };
-    // Obrazy pulpitu z modulow Multiboot2 (dokladna etykieta). Pamiec modulu
-    // pozostaje zarezerwowana w PMM (jak Ustawienia i czcionki BSF), bo plan
-    // instalacji krokowej przechowuje wskaznik do tych bajtow. Brak modulu
-    // (np. rozruch z dysku, gdzie plik juz istnieje) jest tylko logowany.
-    auto instaluj_bmp_z_modulu = [&](const char* etykieta, const char* sciezka, const char* tag){
-        ModulMB2 modul{};
-        if(!znajdz_modul_mb2(g_multiboot_info_ptr, etykieta, &modul) ||
-           !modul.poprawny || !tekst_rowny(modul.cmdline, etykieta)){
-            char b[96]={0};
-            const char* pre="[BSP] Brak modulu obrazu pulpitu: ";
-            size_t p=0; while(pre[p]&&p<60){b[p]=pre[p];p++;}
-            size_t i=0; while(etykieta[i]&&p<95){b[p++]=etykieta[i++];}
-            wypisz_log(b);
-            return;
-        }
-        const uint8_t* dane=reinterpret_cast<const uint8_t*>(uintptr_t(modul.start));
-        const obrazy_startowe::Wynik w=obrazy_startowe::sprawdz_bmp(dane, modul.start, modul.koniec);
-        if(w!=obrazy_startowe::Wynik::Ok){
-            char b[128]={0};
-            const char* pre="[BSP-BLAD] Odrzucono modul obrazu pulpitu: ";
-            size_t p=0; while(pre[p]&&p<60){b[p]=pre[p];p++;}
-            const char* o=obrazy_startowe::opis(w);
-            size_t i=0; while(o[i]&&p<127){b[p++]=o[i++];}
-            wypisz_log(b);
-            return;
-        }
-        instaluj_bmp(sciezka, dane, static_cast<uint32_t>(modul.rozmiar), tag);
-        {
-            char b[96]={0};
-            const char* pre="[BSP] Obraz pulpitu z modulu Multiboot2: ";
-            size_t p=0; while(pre[p]&&p<60){b[p]=pre[p];p++;}
-            size_t i=0; while(etykieta[i]&&p<95){b[p++]=etykieta[i++];}
-            wypisz_log(b);
-        }
-    };
-    instaluj_bmp_z_modulu(obrazy_startowe::EtykietaTest, obrazy_startowe::SciezkaTest, "test");
-    instaluj_bmp_z_modulu(obrazy_startowe::EtykietaTest1, obrazy_startowe::SciezkaTest1, "test1");
+    // Installed systems retain locally maintained tester data on normal boot.
+    if (!instalator_system_zainstalowany() || scisla_instalacja || planowanie_instalacji) {
+        const uint64_t n=uint64_t(_binary_dane_testerzy_testerzy_txt_end)-uint64_t(_binary_dane_testerzy_testerzy_txt_start);
+        if(n>UINT32_MAX || !zapisz_plik_od_nowa("/dane/testerzy/testerzy.txt",reinterpret_cast<const char*>(_binary_dane_testerzy_testerzy_txt_start),uint32_t(n)))
+            wypisz_log("[WSPARCIE] Nie zapisano listy testerow.");
+    }
 
     const uint64_t logo_png_rozmiar =
         static_cast<uint64_t>(
@@ -1964,6 +2026,8 @@ void instaluj_wbudowane_programy() {
                 static_cast<uint32_t>(logo_png_rozmiar))) {
             wypisz_log("[BSP] /obrazy/logo.png dodany do planu instalacji.");
         }
+    } else {
+        blad_zrodla_planu("/obrazy/logo.png");
     }
 
 #if BURSZTYN_TESTY_PSF
@@ -2301,13 +2365,21 @@ void instaluj_wbudowane_programy() {
 
     // Remove only the retired system package's known payload and manifest.
     // Existing theme definitions and motyw.cfg remain untouched on upgrades.
+    if (!planowanie_instalacji) {
     (void)usun_twor("/programy/motywy.cebula/motywy.bur");
     (void)usun_twor("/programy/motywy.cebula/opis.aplikacji");
     (void)usun_twor("/programy/motywy.cebula");
+    }
 
     if (!instaluj_paczke("/programy/diagnostyka.cebula/opis.aplikacji",MANIFEST_DIAGNOSTYKA,
             DIAG_APP_PATH,_binary_diagnostyka_bin_bz_start,_binary_diagnostyka_bin_bz_end))
         wypisz_log("[DIAG] Nie udało się zainstalować Diagnostyki systemu");
+
+    if (!instaluj_paczke("/programy/tarcza.cebula/opis.aplikacji",MANIFEST_TARCZA,
+            AppIdentity::Shield,_binary_tarcza_bin_bz_start,_binary_tarcza_bin_bz_end)) {
+        wypisz_log("[TARCZA] Nie udało się zainstalować Bursztynowej Tarczy.");
+        if (scisla_instalacja) pliki_instalacja_ok = false;
+    }
 
     if (!instaluj_paczke("/programy/menedzer_zadan.cebula/opis.aplikacji",MANIFEST_MENEDZER_ZADAN,
             AppIdentity::TaskManager,_binary_menedzer_zadan_bin_bz_start,_binary_menedzer_zadan_bin_bz_end)) {
@@ -2504,8 +2576,10 @@ void instaluj_wbudowane_programy() {
     }
 #endif
 
+    if(planowanie_instalacji)return;   // ponizej sa tylko importy z zapisem; plan niczego nie zapisuje
     importuj_modul_test8k(g_multiboot_info_ptr);
     importuj_galerie_z_modulu(g_multiboot_info_ptr);
+    powitanie_punkt_startu();
     importuj_muzyke_z_modulu(g_multiboot_info_ptr);
 }
 
@@ -2592,24 +2666,127 @@ const InstalacjaPlikow::Diagnoza* kernel_diagnoza_instalacji(){
     return pliki_instalacja_ok&&ekran_aplikacja_instalacja_ok&&
            tapety_aplikacja_instalacja_ok&&liczba_plikow_kontrolnych!=0&&psf_flush_cache();
 }
-bool kernel_instaluj_system_start(uint64_t* razem){
-    scisla_instalacja=true;pliki_instalacja_ok=true;liczba_plikow_kontrolnych=0;
-    ekran_aplikacja_instalacja_ok=tapety_aplikacja_instalacja_ok=false;
+void kernel_zwolnij_plan_instalacji(){
+    zamknij_surowe();bufor_rozpakowania.zwolnij();
+    zrodla_indeks=0;zrodla_offset=0;zrodla_crc=~0U;zrodla_bajty=0;zrodla_sprawdzone=false;
+    planowane_pliki.zwolnij();pliki_kontrolne.zwolnij();segmenty_kontrolne.zwolnij();
     planowane_liczba=planowane_indeks=0;planowane_katalog_indeks=0;planowane_offset=0;
-    planowane_bajty=planowane_bajty_razem=0;instalacja_krokowa=false;
-    liczba_segmentow_kontrolnych=0;diagnoza_instalacji={};
-    planowanie_instalacji=true;
+    planowane_bajty=planowane_bajty_razem=0;liczba_plikow_kontrolnych=0;liczba_segmentow_kontrolnych=0;
+    plan_sprawdzony=false;instalacja_krokowa=false;
+    planowanie_instalacji=scisla_instalacja=false;plan_granica_stosu=0;   // takze po procesie zamknietym w trakcie planowania
+}
+bool kernel_plan_instalacji_gotowy(){return plan_sprawdzony&&pliki_instalacja_ok&&planowane_liczba!=0;}
+// Budowa i kontrola planu bez zapisow. Po sukcesie kontrola zrodel, zapis i weryfikacja nie przydzielaja juz pamieci.
+bool kernel_przygotuj_plan_instalacji(uint64_t sektory_bsp){
+    using P=InstalacjaPlikow::Przyczyna;
+    kernel_zwolnij_plan_instalacji();
+    diagnoza_instalacji={};pliki_instalacja_ok=true;
+    ekran_aplikacja_instalacja_ok=tapety_aplikacja_instalacja_ok=false;
+    scisla_instalacja=true;planowanie_instalacji=true;
     plan_granica_stosu=reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-    if(pliki_instalacja_ok)instaluj_wbudowane_programy();
+    instaluj_wbudowane_programy();
     plan_granica_stosu=0;
-    planowanie_instalacji=false;
-    instalacja_krokowa=pliki_instalacja_ok&&ekran_aplikacja_instalacja_ok&&
-        tapety_aplikacja_instalacja_ok&&planowane_liczba!=0;
-    if(!instalacja_krokowa&&diagnoza_instalacji.etap==InstalacjaPlikow::Etap::Brak)   // nie nadpisuj konkretnej diagnozy
-        zglos_blad_instalacji(InstalacjaPlikow::Etap::Plan,InstalacjaPlikow::Przyczyna::Limit,
-                              planowane_liczba?planowane_pliki[planowane_liczba-1].path:"(plan)");
+    planowanie_instalacji=false;scisla_instalacja=false;
+    if(!ekran_aplikacja_instalacja_ok)(void)odrzuc_plan(P::BrakZrodla,EKRAN_PROGRAM);
+    if(!tapety_aplikacja_instalacja_ok)(void)odrzuc_plan(P::BrakZrodla,"/programy/tapety.cebula");
+    InstalacjaPlikow::Zasoby tapety{},potrzebne{};
+    uint64_t tapety_bajty=0;uint32_t tapety_pliki=0;
+    if(pliki_instalacja_ok&&!tapety_wymagania_instalacji(g_multiboot_info_ptr,&tapety_bajty,&tapety_pliki))
+        (void)odrzuc_plan(P::BrakZrodla,"tapety.pak");
+    if(pliki_instalacja_ok){
+        tapety=InstalacjaPlikow::zasoby_pakietu(tapety_bajty,tapety_pliki);
+        ModulMB2 test8k{};   // opcjonalny obraz deweloperski zapisywany przed plikami systemowymi
+        if(znajdz_modul_mb2(g_multiboot_info_ptr,"test8k.bmp",&test8k)&&test8k.poprawny){
+            tapety.bloki+=InstalacjaPlikow::bloki_pliku(test8k.rozmiar);++tapety.wezly;
+        }
+        InstalacjaPlikow::Diagnoza d{};
+        if(!InstalacjaPlikow::sprawdz_plan(planowane_pliki.dane,planowane_liczba,KATALOGI_SYSTEMOWE,LICZBA_KATALOGOW_SYSTEMOWYCH,
+                                           tapety,sektory_bsp,&potrzebne,&d))
+            (void)odrzuc_plan(d.przyczyna,d.sciezka,d.oczekiwano,d.odczytano);
+    }
+    if(pliki_instalacja_ok){
+        uint64_t segmenty=0;uint32_t najwiekszy=0;
+        for(unsigned i=0;i<planowane_liczba;++i){
+            const auto&e=planowane_pliki[i];
+            segmenty+=e.size/InstalacjaPlikow::SEGMENT+(e.size%InstalacjaPlikow::SEGMENT!=0);
+            if(e.skompresowany&&e.size>najwiekszy)najwiekszy=e.size;
+        }
+        // Ponad MAKS_SEGMENTOW pliki sa weryfikowane tylko CRC calosci (jak dotad).
+        if(segmenty>InstalacjaPlikow::MAKS_SEGMENTOW)segmenty=InstalacjaPlikow::MAKS_SEGMENTOW;
+        bool ok=pliki_kontrolne.zapewnij(planowane_liczba,InstalacjaPlikow::MAKS_PLIKOW_PLANU,1)&&
+                (!segmenty||segmenty_kontrolne.zapewnij(uint32_t(segmenty),InstalacjaPlikow::MAKS_SEGMENTOW,1));
+        if(ok&&najwiekszy)ok=bufor_rozpakowania.zapewnij(najwiekszy,BlobZ::MAKS_ROZMIAR,1);
+        if(!ok)(void)odrzuc_plan(P::Pamiec,"(plan)");
+    }
+    if(!pliki_instalacja_ok){
+        if(diagnoza_instalacji.etap==InstalacjaPlikow::Etap::Brak)   // odrzucenie zawsze ma podana przyczyne
+            zglos_blad_instalacji(InstalacjaPlikow::Etap::Plan,P::BrakZrodla,"(plan)");
+        kernel_zwolnij_plan_instalacji();return false;
+    }
+    plan_sprawdzony=true;
+    galeria_zaplanuj(g_multiboot_info_ptr,potrzebne,sektory_bsp);
+    char linia[224]{};
+    InstalacjaPlikow::Pisarz w(linia,sizeof(linia));
+    w.t("[INSTALL] PLAN OK: files=");w.u(planowane_liczba);w.t("/");w.u(InstalacjaPlikow::MAKS_PLIKOW_PLANU);
+    w.t(" bytes=");w.u(planowane_bajty_razem);w.t(" blocks=");w.u(potrzebne.bloki);w.t(" inodes=");w.u(potrzebne.wezly);
+    w.t(" heap=");w.u(planowane_pliki.bajty()+pliki_kontrolne.bajty()+segmenty_kontrolne.bajty()+bufor_rozpakowania.bajty());
+    wypisz_log(linia);
+    return true;
+}
+bool kernel_sprawdz_zrodla_step(uint64_t* wykonane,uint64_t* razem,bool* gotowe){
+    using P=InstalacjaPlikow::Przyczyna;
+    if(gotowe)*gotowe=false;
     if(razem)*razem=planowane_bajty_razem;
-    return instalacja_krokowa;
+    if(wykonane)*wykonane=zrodla_bajty;
+    if(!kernel_plan_instalacji_gotowy())return false;
+    if(zrodla_sprawdzone){if(gotowe)*gotowe=true;return true;}
+    constexpr uint32_t PORCJA=64*1024;
+    auto&e=planowane_pliki[zrodla_indeks];
+    const uint32_t n=e.size-zrodla_offset<PORCJA?e.size-zrodla_offset:PORCJA;
+    const bool ostatnia=zrodla_offset+n==e.size;
+    if(e.skompresowany){
+        const auto* zrodlo=reinterpret_cast<const uint8_t*>(e.data);
+        if(zrodla_offset==0){
+            uint32_t surowy=0;
+            if(!BlobZ::rozmiar_surowy(zrodlo,e.koniec,&surowy)||surowy!=e.size)return odrzuc_plan(P::Rozpakowanie,e.path);
+            if(bufor_rozpakowania.pojemnosc<e.size)return odrzuc_plan(P::Pamiec,e.path);
+            if(!BlobZ::otworz(planowany_strumien,zrodlo,e.koniec,bufor_rozpakowania.dane,e.size))
+                return odrzuc_plan(P::Rozpakowanie,e.path);
+        }
+        // Ostatnia porcja: koniec strumienia, dokladny rozmiar, Adler-32 i CRC-32 calego programu.
+        if(!(ostatnia?BlobZ::zakoncz(planowany_strumien):BlobZ::dalej(planowany_strumien,zrodla_offset+n)))
+            return odrzuc_plan(P::Rozpakowanie,e.path);
+        if(ostatnia)e.zrodlo=InstalacjaPlikow::Zrodlo{BlobZ::le32(zrodlo+8),true};
+    }else{
+        zrodla_crc=InstalacjaPlikow::crc32_dalej(zrodla_crc,reinterpret_cast<const uint8_t*>(e.data)+zrodla_offset,n);
+        if(ostatnia){
+            if(e.zrodlo.znane&&e.zrodlo.crc!=~zrodla_crc)return odrzuc_plan(P::ZrodloZmienione,e.path,e.zrodlo.crc,~zrodla_crc);
+            // Ustawienia sa modulem rozruchowym bez wlasnej sumy; jadro zna ich SHA-256 (ta sama kontrola co przy starcie).
+            if(InstalacjaPlikow::rowne_sciezki(e.path,"/programy/ustawienia.cebula/ustawienia.bur")&&
+               !tozsamosc_systemowa_zweryfikuj(e.path,reinterpret_cast<const uint8_t*>(e.data),e.size))
+                return odrzuc_plan(P::Crc,e.path);
+            e.zrodlo=InstalacjaPlikow::Zrodlo{~zrodla_crc,true};   // zapis musi odtworzyc dokladnie te bajty
+        }
+    }
+    zrodla_offset+=n;zrodla_bajty+=n;
+    if(ostatnia){
+        zrodla_offset=0;zrodla_crc=~0U;
+        if(++zrodla_indeks==planowane_liczba)zrodla_sprawdzone=true;
+    }
+    if(wykonane)*wykonane=zrodla_bajty;
+    if(gotowe)*gotowe=zrodla_sprawdzone;
+    return true;
+}
+const char* kernel_opis_galerii(){return opis_galerii;}
+bool kernel_instaluj_system_start(uint64_t* razem){
+    if(razem)*razem=0;
+    if(!kernel_plan_instalacji_gotowy()||!zrodla_sprawdzone)return false;
+    planowane_indeks=0;planowane_katalog_indeks=0;planowane_offset=0;planowane_bajty=0;
+    liczba_plikow_kontrolnych=0;liczba_segmentow_kontrolnych=0;diagnoza_instalacji={};
+    importuj_modul_test8k(g_multiboot_info_ptr);   // opcjonalny obraz deweloperski, poza planem
+    instalacja_krokowa=true;
+    if(razem)*razem=planowane_bajty_razem;
+    return true;
 }
 bool kernel_instaluj_system_step(uint64_t* wykonane,uint32_t* pliki,uint32_t* wszystkie,bool* gotowe){
     if(wykonane)*wykonane=planowane_bajty;
@@ -2633,7 +2810,7 @@ bool kernel_instaluj_system_step(uint64_t* wykonane,uint32_t* pliki,uint32_t* ws
         return true;
     }
     if(planowane_indeks==planowane_liczba){
-        const bool ok=psf_flush_cache();scisla_instalacja=false;instalacja_krokowa=false;
+        const bool ok=psf_flush_cache();instalacja_krokowa=false;bufor_rozpakowania.zwolnij();
         if(gotowe)*gotowe=ok;
         return ok;
     }
@@ -2641,22 +2818,22 @@ bool kernel_instaluj_system_step(uint64_t* wykonane,uint32_t* pliki,uint32_t* ws
     // Skompresowany blob: bufor na caly plik (wymagany przez odwolania wstecz
     // DEFLATE), ale kazdy krok rozpakowuje tylko porcje, ktora zaraz zapisze,
     // wiec krok nie blokuje CPU na czas dekompresji calego pliku.
-    static uint8_t* planowane_surowe=nullptr;
-    static BlobZ::Strumien planowany_strumien;
-    static unsigned planowane_surowe_indeks=0;
-    auto zwolnij_surowe=[](){if(planowane_surowe){kfree(planowane_surowe);planowane_surowe=nullptr;}};
     // Bufor nalezy do jednego pliku; nowy plik (albo ponowiony plan) zawsze
     // otwiera strumien od poczatku.
-    if(planowane_surowe&&(planowane_offset==0||planowane_surowe_indeks!=planowane_indeks))zwolnij_surowe();
+    if(planowane_surowe&&(planowane_offset==0||planowane_surowe_indeks!=planowane_indeks))zamknij_surowe();
     if(e.skompresowany&&!planowane_surowe){
         uint32_t n=0;
         const auto* zrodlo=reinterpret_cast<const uint8_t*>(e.data);
         if(!BlobZ::rozmiar_surowy(zrodlo,e.koniec,&n)||n!=e.size||planowane_offset!=0){log_blad_pliku_instalacji(e.path,"unpack");
             zglos_blad_instalacji(InstalacjaPlikow::Etap::Zapis,InstalacjaPlikow::Przyczyna::Rozpakowanie,e.path,planowane_offset);
             pliki_instalacja_ok=false;return false;}
-        planowane_surowe=static_cast<uint8_t*>(kmalloc(n));
-        if(!planowane_surowe||!BlobZ::otworz(planowany_strumien,zrodlo,e.koniec,planowane_surowe,n)){
-            zwolnij_surowe();log_blad_pliku_instalacji(e.path,"unpack");
+        planowane_surowe=n<=bufor_rozpakowania.pojemnosc?bufor_rozpakowania.dane:nullptr;
+        if(!planowane_surowe){
+            zglos_blad_instalacji(InstalacjaPlikow::Etap::Zapis,InstalacjaPlikow::Przyczyna::Pamiec,e.path,0,0,n);
+            pliki_instalacja_ok=false;return false;
+        }
+        if(!BlobZ::otworz(planowany_strumien,zrodlo,e.koniec,planowane_surowe,n)){
+            zamknij_surowe();log_blad_pliku_instalacji(e.path,"unpack");
             zglos_blad_instalacji(InstalacjaPlikow::Etap::Zapis,InstalacjaPlikow::Przyczyna::Rozpakowanie,e.path);
             pliki_instalacja_ok=false;return false;
         }
@@ -2668,7 +2845,7 @@ bool kernel_instaluj_system_step(uint64_t* wykonane,uint32_t* pliki,uint32_t* ws
         if(!utworz_plik(e.path)){
             log_blad_pliku_instalacji(e.path,"create");
             zglos_blad_instalacji(InstalacjaPlikow::Etap::Zapis,InstalacjaPlikow::Przyczyna::Utworzenie,e.path);
-            zwolnij_surowe();pliki_instalacja_ok=false;return false;
+            zamknij_surowe();pliki_instalacja_ok=false;return false;
         }
     }
     constexpr uint32_t PORCJA=4*1024;
@@ -2683,32 +2860,32 @@ bool kernel_instaluj_system_step(uint64_t* wykonane,uint32_t* pliki,uint32_t* ws
             wypisz_log("[BSP-BLAD] Uszkodzony skompresowany blob aplikacji (CRC/Adler/rozmiar).");
             log_blad_pliku_instalacji(e.path,"unpack",planowane_offset,n);
             zglos_blad_instalacji(InstalacjaPlikow::Etap::Zapis,InstalacjaPlikow::Przyczyna::Rozpakowanie,e.path,planowane_offset,n);
-            zwolnij_surowe();(void)usun_twor(e.path);pliki_instalacja_ok=false;return false;
+            zamknij_surowe();(void)usun_twor(e.path);pliki_instalacja_ok=false;return false;
         }
     }
     if(n&&!zapisz_fragment_pliku(e.path,planowane_offset,dane+planowane_offset,n)){
         log_blad_pliku_instalacji(e.path,"write",planowane_offset,n);
         zglos_blad_instalacji(InstalacjaPlikow::Etap::Zapis,InstalacjaPlikow::Przyczyna::Zapis,e.path,planowane_offset,n);
-        zwolnij_surowe();(void)usun_twor(e.path);pliki_instalacja_ok=false;return false;
+        zamknij_surowe();(void)usun_twor(e.path);pliki_instalacja_ok=false;return false;
     }
     if(!psf_flush_cache()){
         log_blad_pliku_instalacji(e.path,"flush",planowane_offset,n);
         zglos_blad_instalacji(InstalacjaPlikow::Etap::Zapis,InstalacjaPlikow::Przyczyna::Flush,e.path,planowane_offset,n);
-        zwolnij_surowe();(void)usun_twor(e.path);pliki_instalacja_ok=false;return false;
+        zamknij_surowe();(void)usun_twor(e.path);pliki_instalacja_ok=false;return false;
     }
     // CRC calego pliku i segmentow 64 KiB z dokladnie tych bajtow, ktore zostaly zapisane.
     if(planowane_offset==0)InstalacjaPlikow::rejestr_start(rejestr_pliku_instalacji,liczba_segmentow_kontrolnych);
     InstalacjaPlikow::rejestr_dodaj(rejestr_pliku_instalacji,reinterpret_cast<const uint8_t*>(dane+planowane_offset),n,
-                                    segmenty_kontrolne,&liczba_segmentow_kontrolnych);
+                                    segmenty_kontrolne.dane,&liczba_segmentow_kontrolnych,segmenty_kontrolne.pojemnosc);
     planowane_offset+=n;planowane_bajty+=n;
     if(planowane_offset==e.size){
-        if(liczba_plikow_kontrolnych>=MAKS_PLIKOW_KONTROLNYCH){
+        if(liczba_plikow_kontrolnych>=pliki_kontrolne.pojemnosc){
             zglos_blad_instalacji(InstalacjaPlikow::Etap::Zapis,InstalacjaPlikow::Przyczyna::Limit,e.path);
             pliki_instalacja_ok=false;return false;}
         auto&k=pliki_kontrolne[liczba_plikow_kontrolnych++];
         InstalacjaPlikow::rejestr_zakoncz(rejestr_pliku_instalacji,k,e.path,e.size,
-                                          segmenty_kontrolne,&liczba_segmentow_kontrolnych);
-        zwolnij_surowe();
+                                          segmenty_kontrolne.dane,&liczba_segmentow_kontrolnych,segmenty_kontrolne.pojemnosc);
+        zamknij_surowe();
         // Zapisane bajty musza byc bajtami zrodla z chwili planowania; inaczej oczekiwane CRC weryfikacji
         // pochodziloby z pamieci zmienionej w trakcie zapisu (zrodlo != dysk != CRC).
         if(!InstalacjaPlikow::zrodlo_zgodne(e.zrodlo,k)){
@@ -2752,6 +2929,7 @@ const InstalacjaPlikow::Odczyt odczyt_weryfikacji{
 bool kernel_weryfikuj_system_start(uint64_t* razem){
     if(!pliki_instalacja_ok||!ekran_aplikacja_instalacja_ok||
        !tapety_aplikacja_instalacja_ok||liczba_plikow_kontrolnych==0)return false;
+    if(plan_sprawdzony&&liczba_plikow_kontrolnych!=planowane_liczba)return false;   // kazdy plik planu ma dane kontrolne
     uint64_t total=0;for(unsigned i=0;i<liczba_plikow_kontrolnych;++i){
         if(total>UINT64_MAX-pliki_kontrolne[i].rozmiar)return false;
         total+=pliki_kontrolne[i].rozmiar;
@@ -2763,8 +2941,8 @@ bool kernel_weryfikuj_system_start(uint64_t* razem){
 // Jedna porcja 4 KiB: rozmiar, odczyt i CRC-32 (segmentu 64 KiB i calego pliku) wzgledem zapisanych bajtow.
 // Pierwsza niezgodnosc -> diagnoza_instalacji (plik, oczekiwano/odczytano, blok, LBA) + linia [INSTALL DIAG].
 bool kernel_weryfikuj_system_step(uint64_t* wykonane,bool* gotowe){
-    const bool ok=InstalacjaPlikow::weryfikuj_krok(weryfikacja_stan,pliki_kontrolne,liczba_plikow_kontrolnych,
-        segmenty_kontrolne,odczyt_weryfikacji,weryfikacja_buf,gotowe,&diagnoza_instalacji);
+    const bool ok=InstalacjaPlikow::weryfikuj_krok(weryfikacja_stan,pliki_kontrolne.dane,liczba_plikow_kontrolnych,
+        segmenty_kontrolne.dane,odczyt_weryfikacji,weryfikacja_buf,gotowe,&diagnoza_instalacji);
     if(wykonane)*wykonane=weryfikacja_stan.bajty;
     if(ok&&gotowe&&*gotowe){
         char linia[160]="[INSTALL] VERIFY files OK: files=";size_t p=sizeof("[INSTALL] VERIFY files OK: files=")-1;
@@ -2853,6 +3031,33 @@ extern "C" bool system_potwierdz_gotowosc_pulpitu(int pid) {
 
     wypisz_log("[SYSTEM] Pulpit gotowy.");
     wypisz_log("System operacyjny gotowy!");
+#if BURSZTYN_DIAG_SHM_6S4
+    g_diag6s4_oczekuje = true;   // Faza 6-S.4, wylacznie wariant diagnostyczny: test w petli PID 0
+#endif
+#if defined(BURSZTYN_TEST_WX) && BURSZTYN_TEST_WX && defined(BURSZTYN_TEST_4CS2) && BURSZTYN_TEST_4CS2
+    {   // Faza 4C-S2, wylacznie wariant testowy (vmm.cpp): sondy, kontrole audytu globalnego, stres cyklu zycia.
+        vmm_test_4cs2_audyt_kamien("4CS2-AUDYT-PULPIT pulpit gotowy");
+        vmm_test_4cs2_sondy();
+        static const int etapy_audytu[5] = {1, 2, 3, 4, 0};
+        for (int etap : etapy_audytu) vmm_test_4cs2_audyt(etap);
+        g_diag4cs2_stres_oczekuje = true;   // stres i znacznik konca: petla PID 0 (start_jadra)
+    }
+#elif defined(BURSZTYN_TEST_WX) && BURSZTYN_TEST_WX
+    {   // Faza 4C-D, wylacznie wariant testowy: TLB i natywne kontrole negatywne audytora (vmm.cpp).
+        vmm_test_tlb_4cd();
+        vmm_test_mutacja_4cd(1);
+        vmm_test_mutacja_4cd(2);
+        const bool nowy = bws_uruchom_program_z_pliku("/programy/kalkulator.cebula/kalkulator.bur", PZB_UZYTKOWNIK, 0, false);
+        wypisz_log(nowy ? "[SONDA-WX] MUTACJA-3: nowy proces utworzony po mutacji" : "[SONDA-WX] MUTACJA-3: BLAD uruchomienia");
+        vmm_test_mutacja_4cd(3);
+        vmm_test_mutacja_4cd(0);
+        wypisz_log("[SONDA-WX] MUTACJE ZAKONCZONE");
+    }
+#endif
+#if defined(BURSZTYN_TEST_RING3_SONDY) && BURSZTYN_TEST_RING3_SONDY
+    extern void diag_ring3_sondy_uruchom_zewn();
+    diag_ring3_sondy_uruchom_zewn();
+#endif
     aktualizacja_potwierdz_rozruch();
     diag_desktop_ready();
 
@@ -2863,8 +3068,404 @@ extern "C" bool system_potwierdz_gotowosc_pulpitu(int pid) {
  * KERNEL MAIN
  * ========================================================================= */
 
+#ifndef BURSZTYN_DIAG_SHM_6S4
+#define BURSZTYN_DIAG_SHM_6S4 0
+#endif
+#if BURSZTYN_DIAG_SHM_6S4
+/*
+ * Faza 6-S.4 - WYLACZNIE wariant diagnostyczny (nie produkcja): natywny test cyklu zycia SHM i sprzatania procesu.
+ * Petla PID 0 (planista dziala, sprzatanie odroczone w kontekscie timera). Produkcyjne sciezki: BWS 64..67 z Ring 3
+ * (fikstura narzedzia/fixtures/shm_6s4_program.cpp jako test.bur), scheduler_zazadaj_zakonczenia (BWS 97),
+ * zakonczenie po wyjatku, BWS 32. Instrumentacja: przyznanie dostepu (zamiast IPC), odczyty diagnostyczne i hak
+ * przed zwolnieniem ramki SHM (VmmDiagMapowaniaRamki - niezalezny przeglad tablic stron).
+ */
+extern "C" int loader_ostatni_pid_uruchomiony(void);
+extern "C" bool bws_diag6s4_obiekt_tworcy(int pid, uint64_t* handle, uint32_t* stron, uint64_t* pa, uint32_t pa_max);
+extern "C" bool bws_diag6s4_stan(uint64_t handle, uint32_t* mapowania);
+extern "C" bool bws_diag6s4_przyznaj_dostep(uint64_t handle, int pid);
+extern "C" uint32_t bws_diag6s4_rekordy_procesu(int pid);
+extern "C" void bws_diag6s4_liczniki(uint64_t* zwolnione, uint64_t* naruszenia, uint64_t* naruszenie_va, uint64_t* zajete);
+extern "C" uint32_t VmmDiagMapowaniaRamki(uint64_t pa, uint64_t* pierwszy_va);
+extern "C" bool VmmDiagPrzestrzenZarejestrowana(void* pml4);
+extern "C" uint64_t pmm_odmowy_straznika_zwalniania();
+bool CzyRamkaWolna(uint64_t adres_fizyczny);
+#include "diag6s4_wyrocznia.h"
+/*
+ * Faza 6-S.4-R (poprawki diagnostyki po kvm-1):
+ *  - konwencja: KAZDE oczekiwanie wykonywane najpierw, potem wartosci zapisywane do zmiennych lokalnych, potem
+ *    asercja - wypisywane a=/b= opisuja dokladnie stan oceniany przez asercje (kvm-1: nieokreslona kolejnosc
+ *    argumentow wypisywala wartosci sprzed oczekiwania),
+ *  - cykl przestrzeni: N przed uruchomieniem, N + 1 podczas zycia, N po sprzataniu + rejestracja TEJ przestrzeni
+ *    (diag6s4_wyrocznia.h); kvm-1 oczekiwalo blednie N - 1,
+ *  - pliki fikstury i trwale alokacje diagnostyczne przed migawka bazowa; migawki ramek na etapach; druga (rozgrzana)
+ *    powtorka scenariuszy do bilansu ramek,
+ *  - bezpieczne natywne odmowy VMM (null, baza, niezarejestrowany wskaznik) bez zmian stanu produkcyjnego.
+ */
+namespace Diag6s4 {
+static uint32_t sprawdzen = 0, bledow = 0;
+static char linia[240];
+static size_t n = 0;
+static void s(const char* x) { while (*x && n + 1 < sizeof linia) linia[n++] = *x++; linia[n] = 0; }
+static void h(uint64_t v) { s("0x"); for (int i = 15; i >= 0; --i) if (n + 1 < sizeof linia) linia[n++] = "0123456789abcdef"[(v >> (4 * i)) & 15]; linia[n] = 0; }
+static void d(uint64_t v) { char t[24]; int k = 0; do { t[k++] = char('0' + v % 10); v /= 10; } while (v); while (k) { char c[2] = {t[--k], 0}; s(c); } }
+static void start() { n = 0; linia[0] = 0; s("[6S4-KVM] "); }
+static void wypisz() { wypisz_log(linia); }
+static void spij_ms(uint64_t ms) { const uint64_t t0 = czas_monotoniczny_ns(); while (czas_monotoniczny_ns() - t0 < ms * 1000000ULL) asm volatile("pause"); }
+// a i b MUSZA byc wartosciami juz zapisanymi przez wywolujacego (zmienne lokalne), nie wyrazeniami z efektami.
+static void sprawdz(bool ok, const char* nazwa, uint64_t a = 0, uint64_t b = 0) {
+    ++sprawdzen; if (!ok) ++bledow;
+    start(); s(ok ? "OK " : "BLAD "); s(nazwa); s(" a="); h(a); s(" b="); h(b); wypisz();
+}
+template <class F> static bool czekaj(F warunek, uint64_t ms) {
+    const uint64_t t0 = czas_monotoniczny_ns();
+    while (!warunek()) { if (czas_monotoniczny_ns() - t0 > ms * 1000000ULL) return false; spij_ms(10); }
+    return true;
+}
+static int stan(int pid) { return tablica_procesow[pid].stan; }
+static bool zywy(int pid) { return pid > 0 && stan(pid) != PROCES_PUSTY && stan(pid) != PROCES_KONCZACY; }
+static char obraz[512 * 1024];
+static uint32_t rozmiar = 0;
+static const char* const SCIEZKI[4] = {"/programy/test.cebula/s6s4a.bur", "/programy/test.cebula/s6s4b.bur",
+                                       "/programy/test.cebula/s6s4c.bur", "/programy/test.cebula/s6s4d.bur"};
+static int uruchom(const char* sciezka, const char* arg) {
+    if (!bws_uruchom_program_z_pliku_z_argumentem(sciezka, PZB_UZYTKOWNIK, PRAWO_GUI, false, arg)) return -1;
+    return loader_ostatni_pid_uruchomiony();
+}
+static uint64_t licznik(uint64_t pa, unsigned slowo) {
+    const volatile uint64_t* m = static_cast<const volatile uint64_t*>(FizycznyZakresDoWirtualnego(pa, 4096));
+    return m ? m[slowo] : 0;
+}
+static void liczniki(uint64_t* zw, uint64_t* na) { uint64_t va = 0, zaj = 0; bws_diag6s4_liczniki(zw, na, &va, &zaj); }
+static uint32_t mapowania_ramki(uint64_t pa) { return VmmDiagMapowaniaRamki(pa, nullptr); }
+static bool zarejestrowana(void* p) { return p && VmmDiagPrzestrzenZarejestrowana(p); }
+
+// Migawka zasobow fizycznych (bilans ramek): caly sledzony zakres PMM (4 GiB) i zakres alokowalny (< 1 GiB).
+struct Migawka { uint64_t wolne, dostepne, wolne_1g, heap, przestrzenie, regiony, zapieczetowane, tablice_netto, kwarantanna, zw_shm, shm_zajete; };
+static uint64_t wolne_ponizej_1g() {
+    uint64_t w = 0;
+    for (uint64_t pa = 0x100000ULL; pa < 0x40000000ULL; pa += 4096) w += CzyRamkaWolna(pa) ? 1U : 0U;
+    return w;
+}
+static Migawka migawka(const char* etykieta) {
+    Migawka m{};
+    uint64_t st[10] = {};
+    VmmDiagStatystykiRamekKodu(st);
+    uint64_t zw = 0, na = 0, va = 0, zaj = 0;
+    bws_diag6s4_liczniki(&zw, &na, &va, &zaj);
+    m.wolne = pmm_pobierz_wolne_ramki(); m.dostepne = pmm_pobierz_dostepne_ramki(); m.wolne_1g = wolne_ponizej_1g();
+    m.heap = heap_zajete_bajty(); m.przestrzenie = VmmDiagLiczbaPrzestrzeni();
+    m.regiony = st[0]; m.zapieczetowane = st[1]; m.kwarantanna = st[5]; m.tablice_netto = st[8] - st[9];
+    m.zw_shm = zw; m.shm_zajete = zaj;
+    start(); s("MIGAWKA "); s(etykieta); s(" wolne="); d(m.wolne); s(" wolne_1g="); d(m.wolne_1g); s(" dostepne="); d(m.dostepne);
+    s(" tablice_netto="); d(m.tablice_netto); s(" regiony="); d(m.regiony); s(" zapieczetowane="); d(m.zapieczetowane);
+    s(" kwarantanna="); d(m.kwarantanna); s(" heap="); d(m.heap); s(" przestrzenie="); d(m.przestrzenie);
+    s(" zwolnione_shm="); d(m.zw_shm); s(" shm_zajete="); d(m.shm_zajete); wypisz();
+    return m;
+}
+static void roznica(const char* etykieta, const Migawka& a, const Migawka& b) {
+    auto sd = [](int64_t v) { if (v < 0) { s("-"); d(uint64_t(-v)); } else { s("+"); d(uint64_t(v)); } };
+    start(); s("BILANS "); s(etykieta); s(" d_wolne="); sd(int64_t(b.wolne - a.wolne)); s(" d_wolne_1g="); sd(int64_t(b.wolne_1g - a.wolne_1g));
+    s(" d_tablice_netto="); sd(int64_t(b.tablice_netto - a.tablice_netto)); s(" d_regiony="); sd(int64_t(b.regiony - a.regiony));
+    s(" d_zapieczetowane="); sd(int64_t(b.zapieczetowane - a.zapieczetowane)); s(" d_heap="); sd(int64_t(b.heap - a.heap));
+    s(" d_przestrzenie="); sd(int64_t(b.przestrzenie - a.przestrzenie)); s(" d_kwarantanna="); sd(int64_t(b.kwarantanna - a.kwarantanna)); wypisz();
+}
+
+// Zakonczenie procesu bedacego jedynym/ostatnim uczestnikiem obiektu (C: wyjatek, D: zwykle bez unmap).
+static void scenariusz_jedyny(const char* nazwa, const char* sciezka, char rola, uint32_t oczekiwane_strony) {
+    uint64_t zw0 = 0, na0 = 0; liczniki(&zw0, &na0);
+    const uint64_t przestrzenie_przed = VmmDiagLiczbaPrzestrzeni();
+    char arg[2] = {rola, 0};
+    const int pid = uruchom(sciezka, arg);
+    sprawdz(pid > 0, nazwa, uint64_t(pid));
+    if (pid <= 0) return;
+    uint64_t hnd = 0, pa[4] = {}; uint32_t stron = 0;
+    const bool jest = czekaj([&] { return bws_diag6s4_obiekt_tworcy(pid, &hnd, &stron, pa, 4) && bws_diag6s4_rekordy_procesu(pid) >= 1; }, 10000);
+    sprawdz(jest && stron == oczekiwane_strony, "obiekt-utworzony", stron, hnd);
+    void* const przestrzen = tablica_procesow[pid].przestrzen_adresowa;
+    const uint64_t przestrzenie_zywy = VmmDiagLiczbaPrzestrzeni();
+    const bool zar_zywy = zarejestrowana(przestrzen);
+    const uint32_t mp = mapowania_ramki(pa[0]);
+    sprawdz(mp >= 1, "mapowanie-zywe-przed-zakonczeniem", mp);
+    const bool koniec = czekaj([&] { return stan(pid) == PROCES_PUSTY; }, 15000);
+    const int st = stan(pid);
+    sprawdz(koniec, "slot-zwolniony", uint64_t(st));
+    uint64_t zw1 = 0, na1 = 0; liczniki(&zw1, &na1);
+    const bool ob = bws_diag6s4_stan(hnd, nullptr);
+    sprawdz(!ob, "obiekt-zwolniony", hnd);
+    sprawdz(zw1 - zw0 == oczekiwane_strony, "ramki-zwolnione-przez-shm", zw1 - zw0, oczekiwane_strony);
+    sprawdz(na1 == na0, "brak-zwolnienia-zmapowanej-ramki", na1 - na0);
+    const uint64_t przestrzenie_po = VmmDiagLiczbaPrzestrzeni();
+    const bool zar_po = zarejestrowana(przestrzen);
+    const Diag6s4Wyrocznia::CyklPrzestrzeni c{przestrzenie_przed, przestrzenie_zywy, przestrzenie_po, zar_zywy, zar_po, przestrzen != nullptr};
+    const uint32_t m = Diag6s4Wyrocznia::ocen(c);
+    sprawdz(!(m & Diag6s4Wyrocznia::BLAD_ZAREJESTROWANA_PO), "brak-zarejestrowanej-przestrzeni", reinterpret_cast<uint64_t>(przestrzen), zar_po);
+    // Poprawiona semantyka kvm-1 "licznik-przestrzeni": po sprzataniu N (zmierzone przed uruchomieniem), nie N - 1.
+    sprawdz(!(m & Diag6s4Wyrocznia::BLAD_LICZNIK_PO), "licznik-przestrzeni", przestrzenie_po, przestrzenie_przed);
+    sprawdz(!(m & Diag6s4Wyrocznia::BLAD_LICZNIK_ZYWY), "licznik-przestrzeni-zywy", przestrzenie_zywy, przestrzenie_przed);
+    sprawdz(!(m & (Diag6s4Wyrocznia::BLAD_ZAREJESTROWANA_ZYWY | Diag6s4Wyrocznia::BLAD_WSKAZNIK)), "przestrzen-zarejestrowana-zywa",
+            reinterpret_cast<uint64_t>(przestrzen), zar_zywy);
+    for (uint32_t p = 0; p < stron && p < 4; ++p) { const uint32_t ml = mapowania_ramki(pa[p]); sprawdz(ml == 0, "brak-lisci-ramki", pa[p], ml); }
+}
+
+// Wielu uczestnikow: tworca A (dwa mapowania), uczestnik B; wymuszone zakonczenie A, potem B (ostatni).
+static void scenariusz_wielu(uint64_t na0) {
+    const uint64_t n0 = VmmDiagLiczbaPrzestrzeni();
+    const int a = uruchom(SCIEZKI[0], "A");
+    sprawdz(a > 0, "uruchom-A", uint64_t(a));
+    uint64_t hnd = 0, pa[2] = {}; uint32_t stron = 0;
+    const bool a_ok = czekaj([&] { return bws_diag6s4_obiekt_tworcy(a, &hnd, &stron, pa, 2) && bws_diag6s4_rekordy_procesu(a) == 2; }, 10000);
+    sprawdz(a_ok && stron == 2, "A-obiekt-i-dwa-mapowania", stron, hnd);
+    void* const przestrzen_a = tablica_procesow[a].przestrzen_adresowa;
+    const uint64_t n_a = VmmDiagLiczbaPrzestrzeni();
+    const bool zar_a = zarejestrowana(przestrzen_a);
+    sprawdz(n_a == n0 + 1, "A-licznik-przestrzeni-zywy", n_a, n0);
+    sprawdz(zar_a, "A-przestrzen-zarejestrowana-zywa", reinterpret_cast<uint64_t>(przestrzen_a));
+    uint32_t m0 = mapowania_ramki(pa[0]), m1 = mapowania_ramki(pa[1]);
+    sprawdz(m0 == 2 && m1 == 2, "A-dwa-liscie-na-ramke", m0, m1);
+    char arg_b[24] = "B:";
+    for (int i = 15, k = 2; i >= 0; --i) arg_b[k++] = "0123456789abcdef"[(hnd >> (4 * i)) & 15];
+    const int b = uruchom(SCIEZKI[1], arg_b);
+    const bool dostep_b = b > 0 && bws_diag6s4_przyznaj_dostep(hnd, b);
+    sprawdz(dostep_b, "uruchom-B-i-dostep", uint64_t(b));
+    uint32_t mapowania = 0;
+    const bool b_ok = czekaj([&] { return bws_diag6s4_rekordy_procesu(b) == 1 && bws_diag6s4_stan(hnd, &mapowania) && mapowania == 3; }, 10000);
+    sprawdz(b_ok, "B-zmapowane-mapowania-3", mapowania);
+    void* const przestrzen_b = tablica_procesow[b].przestrzen_adresowa;
+    const uint64_t n_b = VmmDiagLiczbaPrzestrzeni();
+    const bool zar_b = zarejestrowana(przestrzen_b);
+    sprawdz(n_b == n0 + 2, "B-licznik-przestrzeni-zywy", n_b, n0);
+    sprawdz(zar_b && przestrzen_b != przestrzen_a, "B-przestrzen-zarejestrowana-zywa", reinterpret_cast<uint64_t>(przestrzen_b));
+    const bool pracuje = czekaj([&] { return licznik(pa[0], 2) > 20; }, 10000);
+    const uint64_t cb = licznik(pa[0], 2);
+    sprawdz(pracuje, "B-pracuje", cb);
+    m0 = mapowania_ramki(pa[0]);
+    sprawdz(m0 == 3, "trzy-liscie-ramki-0", m0);
+    uint64_t zw1 = 0, na1 = 0; liczniki(&zw1, &na1);
+    start(); s("WYMUSZONE zakonczenie tworcy A pid="); d(uint64_t(a)); s(" (BWS 97 / scheduler_zazadaj_zakonczenia)"); wypisz();
+    const int za = scheduler_zazadaj_zakonczenia(a);
+    sprawdz(za >= 0, "zadanie-zakonczenia-A", uint64_t(int64_t(za)));
+    const bool a_pusty = czekaj([&] { return stan(a) == PROCES_PUSTY; }, 15000);
+    const int st_a = stan(a);
+    sprawdz(a_pusty, "A-slot-zwolniony", uint64_t(st_a));
+    uint64_t zw2 = 0, na2 = 0; liczniki(&zw2, &na2);
+    const bool ob = bws_diag6s4_stan(hnd, &mapowania);
+    sprawdz(ob && mapowania == 1, "obiekt-zywy-po-A-mapowania-1", mapowania);
+    sprawdz(zw2 == zw1, "ramki-wspoldzielone-nie-zwolnione", zw2 - zw1);
+    const bool w0 = CzyRamkaWolna(pa[0]), w1 = CzyRamkaWolna(pa[1]);
+    sprawdz(!w0 && !w1, "ramki-zajete-w-PMM", pa[0], pa[1]);
+    m0 = mapowania_ramki(pa[0]); m1 = mapowania_ramki(pa[1]);
+    sprawdz(m0 == 1 && m1 == 1, "liscie-A-usuniete-B-zachowane", m0, m1);
+    const bool zar_a_po = zarejestrowana(przestrzen_a);
+    sprawdz(!zar_a_po, "A-brak-zarejestrowanej-przestrzeni", reinterpret_cast<uint64_t>(przestrzen_a));
+    const uint32_t rek_a = bws_diag6s4_rekordy_procesu(a);
+    sprawdz(rek_a == 0, "A-brak-rekordow-mapowan", rek_a);
+    const uint64_t n_po_a = VmmDiagLiczbaPrzestrzeni();
+    const bool zar_b_po_a = zarejestrowana(przestrzen_b);
+    sprawdz(n_po_a == n0 + 1, "licznik-przestrzeni-po-A", n_po_a, n0);
+    sprawdz(zar_b_po_a, "B-przestrzen-zachowana-po-A", reinterpret_cast<uint64_t>(przestrzen_b));
+    const uint64_t c0 = licznik(pa[0], 2);
+    spij_ms(1500);
+    const uint64_t c1 = licznik(pa[0], 2);
+    const bool b_zywy = zywy(b);
+    sprawdz(b_zywy && c1 > c0 + 10, "B-dziala-po-zakonczeniu-tworcy", c0, c1);
+    const uint64_t wz0 = licznik(pa[0], 0), wz1 = licznik(pa[1], 0);
+    sprawdz(wz0 == 0x6534A11CE0000001ULL && wz1 == 0x6534B0B000000002ULL, "wzorzec-nienaruszony", wz0, wz1);
+    start(); s("WYMUSZONE zakonczenie ostatniego uczestnika B pid="); d(uint64_t(b)); wypisz();
+    const int zb = scheduler_zazadaj_zakonczenia(b);
+    sprawdz(zb >= 0, "zadanie-zakonczenia-B", uint64_t(int64_t(zb)));
+    const bool b_pusty = czekaj([&] { return stan(b) == PROCES_PUSTY; }, 15000);
+    const int st_b = stan(b);
+    sprawdz(b_pusty, "B-slot-zwolniony", uint64_t(st_b));
+    uint64_t zw3 = 0, na3 = 0; liczniki(&zw3, &na3);
+    const bool ob2 = bws_diag6s4_stan(hnd, nullptr);
+    sprawdz(!ob2, "obiekt-zwolniony-po-ostatnim", hnd);
+    sprawdz(zw3 - zw2 == 2, "dwie-ramki-zwolnione", zw3 - zw2);
+    sprawdz(na3 == na0, "brak-zwolnienia-zmapowanej-ramki", na3 - na0);
+    m0 = mapowania_ramki(pa[0]); m1 = mapowania_ramki(pa[1]);
+    sprawdz(m0 == 0 && m1 == 0, "brak-lisci-po-ostatnim", m0, m1);
+    const bool zar_b_po = zarejestrowana(przestrzen_b);
+    sprawdz(!zar_b_po, "B-brak-zarejestrowanej-przestrzeni", reinterpret_cast<uint64_t>(przestrzen_b));
+    const uint64_t n_po_b = VmmDiagLiczbaPrzestrzeni();
+    sprawdz(n_po_b == n0, "licznik-przestrzeni-po-B", n_po_b, n0);
+}
+
+// Powtorka (rozgrzana) do bilansu ramek: te same sciezki, tylko kontrola zakonczenia i rozliczenia.
+static bool powtorka() {
+    const int a = uruchom(SCIEZKI[0], "A");
+    uint64_t hnd = 0, pa[2] = {}; uint32_t stron = 0;
+    if (a <= 0 || !czekaj([&] { return bws_diag6s4_obiekt_tworcy(a, &hnd, &stron, pa, 2) && bws_diag6s4_rekordy_procesu(a) == 2; }, 10000)) return false;
+    char arg_b[24] = "B:";
+    for (int i = 15, k = 2; i >= 0; --i) arg_b[k++] = "0123456789abcdef"[(hnd >> (4 * i)) & 15];
+    const int b = uruchom(SCIEZKI[1], arg_b);
+    if (b <= 0 || !bws_diag6s4_przyznaj_dostep(hnd, b)) return false;
+    uint32_t mp = 0;
+    if (!czekaj([&] { return bws_diag6s4_rekordy_procesu(b) == 1 && bws_diag6s4_stan(hnd, &mp) && mp == 3; }, 10000)) return false;
+    (void)scheduler_zazadaj_zakonczenia(a);
+    if (!czekaj([&] { return stan(a) == PROCES_PUSTY; }, 15000)) return false;
+    (void)scheduler_zazadaj_zakonczenia(b);
+    if (!czekaj([&] { return stan(b) == PROCES_PUSTY; }, 15000)) return false;
+    const int c = uruchom(SCIEZKI[2], "C");
+    if (c <= 0 || !czekaj([&] { return stan(c) == PROCES_PUSTY; }, 15000)) return false;
+    const int dd = uruchom(SCIEZKI[3], "D");
+    if (dd <= 0 || !czekaj([&] { return stan(dd) == PROCES_PUSTY; }, 15000)) return false;
+    return !bws_diag6s4_stan(hnd, nullptr);
+}
+
+static void przebieg() {
+    start(); s("START test natywny cyklu zycia SHM (wariant diagnostyczny 6-S.4-R)"); wypisz();
+    const uint32_t r = rozmiar_pliku("/programy/test.cebula/test.bur");
+    uint32_t got = 0;
+    if (r && r <= sizeof obraz && czytaj_fragment_pliku("/programy/test.cebula/test.bur", 0, obraz, r, &got) && got == r) rozmiar = r;
+    sprawdz(rozmiar != 0, "obraz-fikstury", r);
+    // Przygotowanie PRZED migawka bazowa: kopie obrazu (polityka pojedynczej instancji) - zapisy PSF nie wchodza do bilansu.
+    uint32_t zapisane = 0;
+    for (const char* p : SCIEZKI) zapisane += (rozmiar && zapisz_plik_od_nowa(p, obraz, rozmiar)) ? 1U : 0U;
+    sprawdz(zapisane == 4, "przygotowanie-plikow-fikstury", zapisane);
+    // Bezpieczne natywne odmowy VMM (brak skutkow ubocznych): kontrola nastepuje przed jakakolwiek modyfikacja.
+    const int z_null = VmmZniszczPrzestrzenProcesuSprawdzona(nullptr);
+    const int z_baza = VmmZniszczPrzestrzenProcesuSprawdzona(VmmDiagBazowePml4());
+    const int z_obca = VmmZniszczPrzestrzenProcesuSprawdzona(obraz);
+    sprawdz(z_null == 2 && z_baza == 2 && z_obca == 2, "vmm-odmowy-zniszczenia-null-baza-niezarejestrowana",
+            uint64_t(int64_t(z_null)) << 32 | uint32_t(z_baza), uint64_t(int64_t(z_obca)));
+    void* const va_shm = reinterpret_cast<void*>(0x0000004000000000ULL);
+    const int o_null = VmmOdmapujStroneWspoldzielonaWPrzestrzeni(nullptr, va_shm, 0x1000);   // PID 0: biezace CR3 = baza
+    const int o_obca = VmmOdmapujStroneWspoldzielonaWPrzestrzeni(obraz, va_shm, 0x1000);
+    sprawdz(o_null == -1 && o_obca == -1, "vmm-odmowy-odmapowania-null-niezarejestrowana", uint64_t(int64_t(o_null)), uint64_t(int64_t(o_obca)));
+    // Negatyw wyroczni: wyciek przestrzeni (licznik N + 1 i przestrzen nadal zarejestrowana) MUSI byc wykryty.
+    const uint32_t neg = Diag6s4Wyrocznia::ocen({7, 8, 8, true, true, true});
+    sprawdz((neg & Diag6s4Wyrocznia::BLAD_LICZNIK_PO) && (neg & Diag6s4Wyrocznia::BLAD_ZAREJESTROWANA_PO), "wyrocznia-wykrywa-wyciek-przestrzeni", neg);
+
+    uint64_t zw0, na0, va0, zaj0; bws_diag6s4_liczniki(&zw0, &na0, &va0, &zaj0);
+    const uint64_t przestrzenie0 = VmmDiagLiczbaPrzestrzeni(), odmowy0 = pmm_odmowy_straznika_zwalniania();
+    const Migawka m0 = migawka("baza");
+
+    scenariusz_wielu(na0);
+    const Migawka m_ab = migawka("po-A-B");
+    scenariusz_jedyny("uruchom-C-wyjatek", SCIEZKI[2], 'C', 1);
+    scenariusz_jedyny("uruchom-D-zwykle", SCIEZKI[3], 'D', 3);
+    const Migawka m1 = migawka("po-przebiegu-1");
+
+    uint64_t zw4, na4, va4, zaj4; bws_diag6s4_liczniki(&zw4, &na4, &va4, &zaj4);
+    sprawdz(na4 == na0, "brak-naruszen-lacznie", na4 - na0, va4);
+    sprawdz(zaj4 == zaj0, "shm-zajete-bez-wycieku", zaj4, zaj0);
+    const uint64_t przestrzenie1 = VmmDiagLiczbaPrzestrzeni();
+    sprawdz(przestrzenie1 == przestrzenie0, "przestrzenie-bez-wycieku", przestrzenie1, przestrzenie0);
+    const uint64_t odmowy1 = pmm_odmowy_straznika_zwalniania();
+    sprawdz(odmowy1 == odmowy0, "brak-odmow-straznika-PMM", odmowy1 - odmowy0);
+
+    // Rozgrzana powtorka: bilans ramek bez efektow pierwszego uzycia (regiony strefy kodu, pamiec podreczna).
+    const bool pw = powtorka();
+    const Migawka m2 = migawka("po-przebiegu-2");
+    uint64_t zw5, na5, va5, zaj5; bws_diag6s4_liczniki(&zw5, &na5, &va5, &zaj5);
+    sprawdz(pw, "powtorka-wszystkie-sprzatniete", pw);
+    sprawdz(na5 == na0 && zaj5 == zaj0 && m2.przestrzenie == przestrzenie0, "powtorka-bez-naruszen-i-wyciekow", na5 - na0, zaj5);
+    roznica("przebieg-1 (baza -> po-A-B)", m0, m_ab);
+    roznica("przebieg-1 (baza -> koniec)", m0, m1);
+    roznica("przebieg-2 (rozgrzany)", m1, m2);
+    start(); s("WYNIK "); s(bledow ? "FAIL" : "PASS"); s(" sprawdzen="); d(sprawdzen); s(" bledow="); d(bledow); wypisz();
+}
+}  // namespace Diag6s4
+#endif
+
+/*
+ * Faza R1B: dwa wejscia, jeden potok inicjalizacji.
+ *  - kernel_main(magic, mbi)        - wejscie Multiboot2 z boot.S (32-bit -> Long Mode, PA == VA),
+ *  - kernel_main_natywny(kontrakt)  - wejscie natywne 64-bit (jadro/arch/wejscie64.S -> start_natywny.cpp),
+ * oba koncza w start_jadra(): ten sam PMM (z kontraktu), VMM, sterowniki, planista i aplikacje.
+ * Natywne wejscie nadal korzysta z informacji w formacie MBI (kontrakt.informacje_adres) - docelowy BRBI to Faza 7.
+ */
+namespace {
+const KontraktPamieci::KontraktV1* g_kontrakt_natywny = nullptr;
+}
+
+[[noreturn]] static void start_jadra(uint64_t multiboot_info_ptr);
+extern "C" bool bursztyn_krypto_wypelnij_losowe(uint8_t*, size_t);   // jadro/bws/bezpieczenstwo.cpp
+#if defined(BURSZTYN_TEST_RING3_SONDY) && BURSZTYN_TEST_RING3_SONDY
+#include "obraz_jadra.h"
+/* Faza 4C-D, WYLACZNIE wariant diagnostyczny: cele sond Ring 3 (testy/ring3_sonda/sonda_r3.cpp). Wszystkie adresy
+ * sa wyliczane w czasie dzialania i przekazywane procesom PZB_UZYTKOWNIK jako argument startowy. */
+volatile uint64_t diag_r3_cel_danych = 0x5A5A5A5A5A5A5A5AULL;          // .data jadra (RW+NX, U/S=0)
+static const char diag_r3_cel_ro[] = "R3-SONDA-RODATA";                // .rodata jadra
+static void diag_ring3_sondy_uruchom() {
+    const uint64_t tekst = reinterpret_cast<uint64_t>(&diag_ring3_sondy_uruchom);
+    const uint64_t dane = reinterpret_cast<uint64_t>(&diag_r3_cel_danych);
+    const ObrazJadra::Uklad* uk = ObrazJadraAktywny();
+    auto hhdm = [&](uint64_t va) -> uint64_t {
+        return uk && va >= uk->va_poczatek && va < uk->va_koniec ? BAZA_MAPOWANIA_FIZYCZNEGO + uk->pa_poczatek + (va - uk->va_poczatek) : 0;
+    };
+    struct { char tryb; uint64_t cel; } sondy[] = {
+        {'c', 0}, {'r', tekst}, {'w', dane}, {'x', tekst}, {'r', hhdm(tekst)}, {'w', hhdm(dane)},
+        {'w', reinterpret_cast<uint64_t>(diag_r3_cel_ro)}, {'r', 0x500000000ULL /* sterta jadra */},
+        {'t', 0},   /* Faza 4C-S2: zapis do wlasnego .text (cel liczony w procesie) */
+    };
+    char log[200];
+    size_t p = 0;
+    auto s = [&](const char* x) { while (*x && p + 1 < sizeof log) log[p++] = *x++; log[p] = 0; };
+    auto h = [&](uint64_t v) { for (int i = 15; i >= 0; --i) if (p + 1 < sizeof log) log[p++] = "0123456789abcdef"[(v >> (4 * i)) & 15]; log[p] = 0; };
+    s("[R3-SONDA-JADRO] cel danych VA=0x"); h(dane); s(" wartosc=0x"); h(diag_r3_cel_danych);
+    s(" HHDM=0x"); h(hhdm(dane)); s(" tekst=0x"); h(tekst);
+    wypisz_log(log);
+    // Polityka pojedynczej instancji (reason=already-running): kazda sonda ma wlasna kopie obrazu w PSF.
+    static char obraz[64 * 1024];
+    const uint32_t rozmiar = rozmiar_pliku("/programy/test.cebula/test.bur");
+    uint32_t got = 0;
+    const bool obraz_ok = rozmiar && rozmiar <= sizeof obraz &&
+        czytaj_fragment_pliku("/programy/test.cebula/test.bur", 0, obraz, rozmiar, &got) && got == rozmiar;
+    for (unsigned i = 0; i < sizeof sondy / sizeof sondy[0]; ++i) {
+        char sciezka[48] = "/programy/test.cebula/sonda0.bur";
+        sciezka[27] = char('0' + i);
+        if (!obraz_ok || !zapisz_plik_od_nowa(sciezka, obraz, rozmiar)) {
+            p = 0; s("[R3-SONDA-JADRO] kopia obrazu BLAD "); s(sciezka); wypisz_log(log); continue;
+        }
+        char arg[40];
+        size_t q = 0;
+        arg[q++] = char('0' + i); arg[q++] = ':'; arg[q++] = sondy[i].tryb; arg[q++] = ':';
+        for (int k = 15; k >= 0; --k) arg[q++] = "0123456789abcdef"[(sondy[i].cel >> (4 * k)) & 15];
+        arg[q] = 0;
+        const bool ok = bws_uruchom_program_z_pliku_z_argumentem(sciezka, PZB_UZYTKOWNIK, 0, false, arg);   // sciezka jadra
+        p = 0; s("[R3-SONDA-JADRO] uruchomienie "); s(arg); s(ok ? " OK" : " BLAD");
+        wypisz_log(log);
+    }
+}
+void diag_ring3_sondy_uruchom_zewn() { diag_ring3_sondy_uruchom(); }
+#endif
+#if defined(BURSZTYN_DIAG_BUR_NAGLOWEK) && BURSZTYN_DIAG_BUR_NAGLOWEK
+/* Faza 4C-D, WYLACZNIE wariant diagnostyczny: stan naglowka /menedzer_okien.bur w PSF na kolejnych etapach startu
+ * (pierwsze 16 B, blok 0 pliku, VA/PA bloku w RAM-dysku) - lokalizacja chwili i miejsca uszkodzenia. */
+static void diag_bur_naglowek(const char* etap) {
+    uint8_t b[16] = {};
+    uint32_t got = 0;
+    const bool ok = czytaj_fragment_pliku("/menedzer_okien.bur", 0, reinterpret_cast<char*>(b), 16, &got);
+    uint64_t lba = ~0ULL, pa = 0;
+    const bool l = psf_lba_bloku_pliku("/menedzer_okien.bur", 0, &lba);
+    const uint64_t va = 0x200000000ULL + (l ? lba * 4096ULL : 0);
+    const bool p = l && WirtualnyDoFizycznego(reinterpret_cast<void*>(va), &pa);
+    char t[220];
+    size_t n = 0;
+    auto s = [&](const char* x) { while (*x && n + 1 < sizeof t) t[n++] = *x++; };
+    auto h = [&](uint64_t v, int cyfr) { for (int i = cyfr - 1; i >= 0 && n + 1 < sizeof t; --i) t[n++] = "0123456789ABCDEF"[(v >> (4 * i)) & 15]; };
+    s("[DIAG-BUR] "); s(etap); s(ok ? " odczyt=OK" : " odczyt=BLAD"); s(" got="); h(got, 4);
+    s(" blok0="); h(lba, 8); s(" VA=0x"); h(va, 16); s(p ? " PA=0x" : " PA=?"); if (p) h(pa, 16);
+    s(" bajty=");
+    for (int i = 0; i < 16; ++i) { h(b[i], 2); if (i != 15) s(" "); }
+    t[n] = 0;
+    wypisz_log(t);
+}
+#endif
+#if defined(BURSZTYN_TEST_WX) && BURSZTYN_TEST_WX
+extern "C" void vmm_test_sondy_wx();
+#endif
+
+#if defined(BURSZTYN_TEST_WEJSCIE64) && BURSZTYN_TEST_WEJSCIE64
+extern "C" void r1b_uprzaz_testowa(uint64_t multiboot_magic, uint64_t multiboot_info_ptr);
+#endif
+
 extern "C" void kernel_main(uint64_t multiboot_magic,
                             uint64_t multiboot_info_ptr) {
+#if defined(BURSZTYN_TEST_WEJSCIE64) && BURSZTYN_TEST_WEJSCIE64
+    /* TYLKO wariant testowy R1B: przeniesienie fizyczne i wejscie natywne; wraca, gdy warunki nie sa spelnione. */
+    r1b_uprzaz_testowa(multiboot_magic, multiboot_info_ptr);
+#endif
     /*
      * Cala faza inicjalizacji wykonuje sie atomowo wzgledem IRQ.
      * Szczegolnie wazne jest, aby timer APIC nie uruchomil schedulera
@@ -2889,6 +3490,22 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
             "Brak wskaznika informacji Multiboot2.");
     }
 
+    start_jadra(multiboot_info_ptr);
+}
+
+/* Wywolywane przez wejscie_jadra64_c po walidacji stanu CPU i przyjeciu kontraktu (kopia w .bss jadra). */
+extern "C" [[noreturn]] void kernel_main_natywny(const KontraktPamieci::KontraktV1* kontrakt) {
+    BootTiming::entry();
+    asm volatile("cli" ::: "memory");
+    if (!kontrakt) {
+        zatrzymaj_start("Wejscie natywne bez kontraktu pamieci rozruchu.");
+    }
+    g_kontrakt_natywny = kontrakt;
+    serial_wypisz("[ROZRUCH] Wejscie natywne 64-bit: kontrakt przyjety.\n");
+    start_jadra(kontrakt->informacje_adres);
+}
+
+[[noreturn]] static void start_jadra(uint64_t multiboot_info_ptr) {
     g_multiboot_info_ptr = multiboot_info_ptr;
     display_mode_policy.follow_host=zadano_automatyczne_testy(g_multiboot_info_ptr,"bursztyn.display=host");
     display_mode_policy.observe_host=zadano_automatyczne_testy(g_multiboot_info_ptr,"bursztyn.display=observe");
@@ -2938,8 +3555,41 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
      * Fundament CPU i pamieci
      * ------------------------------------------------------------------ */
 
-    InicjalizujPMM(
-        multiboot_info_ptr);
+    if (g_kontrakt_natywny) {
+        (void)InicjalizujPMMZKontraktem(g_kontrakt_natywny, sizeof(*g_kontrakt_natywny));
+    } else {
+        InicjalizujPMM(
+            multiboot_info_ptr);
+    }
+
+    /*
+     * Faza R1A: PMM odrzuca kontrakt pamieci rozruchu fail-closed (np. obraz jadra zaladowany na ACPI NVS).
+     * Kontynuacja bez PMM konczyla sie dawniej nieokreslonym bledem pozniej; teraz zatrzymujemy start jawnie,
+     * z przyczyna na COM1. Grafika nie jest jeszcze gotowa - komunikat trafia wylacznie do portu szeregowego.
+     */
+    {
+        const StatusPamieciRozruchu st = PmmStatusRozruchu();
+        if (st.kod != 0) {
+            char hex[19] = {'0', 'x'};
+            const char* cyfry = "0123456789ABCDEF";
+            for (int i = 0; i < 16; ++i) hex[2 + i] = cyfry[(st.adres >> (60 - 4 * i)) & 0xFU];
+            hex[18] = 0;
+            char kod[4] = {char('0' + (st.kod / 10) % 10), char('0' + st.kod % 10), 0, 0};
+            char typ[2] = {char('0' + (st.typ_mapy % 10)), 0};
+            serial_wypisz("\n[PAMIEC] KRYTYCZNY BLAD WLASNOSCI PAMIECI ROZRUCHU: kod=");
+            serial_wypisz(kod);
+            serial_wypisz(" typ_mapy=");
+            serial_wypisz(typ);
+            serial_wypisz(" adres=");
+            serial_wypisz(hex);
+            serial_wypisz("\n[PAMIEC] ");
+            serial_wypisz(st.opis ? st.opis : "brak opisu");
+            serial_wypisz("\n[PAMIEC] Jadro nie moze cofnac nadpisania pamieci firmware dokonanego przed wejsciem;"
+                          " start zatrzymany zamiast traktowac te pamiec jako dostepna.\n");
+            zatrzymaj_start(
+                "Krytyczny blad wlasnosci pamieci rozruchu (PMM).");
+        }
+    }
 
     InicjalizujGDT();
 
@@ -2951,11 +3601,40 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
 
     InicjalizujIDT();
 
-    InicjalizujVMM();
+    {
+        /* BOOT-SAFE (H1): porazka obowiazkowej inicjalizacji VMM zatrzymuje start (bez fail-open). */
+        const VmmInicjalizacja::Wynik wynik_vmm = InicjalizujVMM();
+        if (wynik_vmm.etap != VmmInicjalizacja::Etap::OK) {
+            zatrzymaj_start_pamieci(wynik_vmm);
+        }
+        /* H4: ramki zwalniane przed publikacja HHDM nie mogly zostac wyzerowane - pozostaly zajete (jawny raport). */
+        PmmStatystykiZwalniania st{};
+        PmmPobierzStatystykiZwalniania(&st);
+        if (st.zatrzymane_ramki != 0) {
+            char b[96] = "[PAMIEC] ramki zatrzymane bez sanityzacji przed publikacja HHDM: 0x";
+            const size_t n = sizeof("[PAMIEC] ramki zatrzymane bez sanityzacji przed publikacja HHDM: 0x") - 1;
+            for (int i = 0; i < 16; ++i) b[n + i] = "0123456789ABCDEF"[(st.zatrzymane_ramki >> (60 - 4 * i)) & 0xFU];
+            b[n + 16] = '\n';
+            b[n + 17] = 0;
+            serial_wypisz(b);
+        }
+    }
 
     if (!PobierzAktualnePML4()) {
         zatrzymaj_start(
             "VMM nie udostepnil aktywnego PML4.");
+    }
+
+    /*
+     * R1B: MBI i moduly sa czytane dalej przez PA-jako-wskaznik. Wolno to tylko, gdy w planie bazowej przestrzeni
+     * ich strony sa tozsamosciowe (nie w oknie obrazu nie-tozsamosciowego ani w dziurze aliasu).
+     */
+    {
+        uint64_t adres_bledu = 0;
+        if (!PmmZasobyRozruchuTozsamosciowe(&adres_bledu)) {
+            serial_wypisz("[PAMIEC] MBI albo modul rozruchu nie jest dostepny tozsamosciowo po VMM.\n");
+            zatrzymaj_start("Zasob rozruchu poza bezpiecznym mapowaniem tozsamosciowym.");
+        }
     }
 
     inicjalizuj_syscalls();
@@ -3024,6 +3703,9 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
 
     wypisz_log(
         "[HEAP] Sterta jadra 16 MiB gotowa.");
+#if defined(BURSZTYN_TEST_WX) && BURSZTYN_TEST_WX
+    vmm_test_sondy_wx();   // Faza 4C-S, wylacznie wariant testowy: sondy sprzetowego W^X (vmm.cpp)
+#endif
 
     if (!stos_jadra_inicjalizuj()) {
         zatrzymaj_start(
@@ -3310,7 +3992,16 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
     Storage::Partition boot_partition{};
     if(instalator_system_zainstalowany()){
         bool found=false;
-        for(uint32_t i=0;blokowy_znajdz_bsp(i,&boot_partition);++i){
+        if(const uint8_t* guid=instalator_bsp_wymagany()){
+            // BPR wskazal partycje z dysku startowego: bez niej, z jej klonem albo bez ukonczenia system nie startuje.
+            uint32_t liczba=0;
+            if(blokowy_znajdz_bsp_guid(guid,&boot_partition,&liczba)){
+                psf_ustaw_partycje(&boot_partition);
+                inicjalizuj_psf(reinterpret_cast<void*>(ADRES_RAM_DYSKU_PSF),ROZMIAR_RAM_DYSKU_PSF);
+                found=psf_weryfikuj_dysk();
+            }
+            if(liczba>1)zatrzymaj_start("Wiecej niz jeden dysk ma partycje systemowa wskazana przez BPR. Odlacz kopie dysku.");
+        }else for(uint32_t i=0;blokowy_znajdz_bsp(i,&boot_partition);++i){
             psf_ustaw_partycje(&boot_partition);
             inicjalizuj_psf(reinterpret_cast<void*>(ADRES_RAM_DYSKU_PSF),ROZMIAR_RAM_DYSKU_PSF);
             if(psf_weryfikuj_dysk()){found=true;break;}
@@ -3379,6 +4070,9 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
      * ------------------------------------------------------------------ */
 
     instaluj_wbudowane_programy();
+#if defined(BURSZTYN_DIAG_BUR_NAGLOWEK) && BURSZTYN_DIAG_BUR_NAGLOWEK
+    diag_bur_naglowek("po-instalacji");
+#endif
     if(instalator_tryb()){
         extern uint8_t _binary_instalator_bin_bz_start[],_binary_instalator_bin_bz_end[];
         if(!::zapewnij_katalog("/programy/instalator.cebula")||
@@ -3390,8 +4084,14 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
     powitanie_punkt_startu();
     motyw_inicjalizuj();
     tapety_inicjalizuj(g_multiboot_info_ptr);
+#if defined(BURSZTYN_DIAG_BUR_NAGLOWEK) && BURSZTYN_DIAG_BUR_NAGLOWEK
+    diag_bur_naglowek("po-tapetach");
+#endif
     powitanie_punkt_startu();
     ekran_inicjalizuj();
+#if defined(BURSZTYN_DIAG_BUR_NAGLOWEK) && BURSZTYN_DIAG_BUR_NAGLOWEK
+    diag_bur_naglowek("po-ekranie");
+#endif
     powitanie_punkt_startu();
     PrezentacjaStartu::zakoncz_inicjalizacje();
     input_set_pointer_ready(true);
@@ -3442,6 +4142,21 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
      * Pierwszy proces Ring 3
      * ------------------------------------------------------------------ */
 
+#if defined(BURSZTYN_DIAG_BUR_NAGLOWEK) && BURSZTYN_DIAG_BUR_NAGLOWEK
+    diag_bur_naglowek("przed-uruchomieniem");
+#endif
+    {   /* Faza 4C-D: aplikacje BUR v2 (w tym Menedzer Okien) wymagaja bezpiecznej entropii dla ASLR. Dostawca
+         * (bezpieczenstwo.cpp) dziala fail-closed: RDRAND albo VirtIO-RNG. Brak obu = jawny komunikat zamiast
+         * ogolnego bledu loadera (polityka bez zmian - zadnego slabego zrodla zastepczego). */
+        uint8_t proba_entropii[16];
+        const bool entropia = bursztyn_krypto_wypelnij_losowe(proba_entropii, sizeof(proba_entropii));
+        for (auto& b : proba_entropii) static_cast<volatile uint8_t&>(b) = 0;
+        if (!entropia) {
+            zatrzymaj_start(
+                "Brak bezpiecznego zrodla entropii (RDRAND albo VirtIO-RNG). Aplikacje BUR v2 wymagaja losowego "
+                "ukladu ASLR - start zatrzymany (fail-closed).");
+        }
+    }
     if (!bws_uruchom_program_z_pliku(
             "/menedzer_okien.bur",
             PZB_USLUGI,
@@ -3534,6 +4249,8 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
         virtio_input_obsluz();
         ekran_obsluz_timeout();
         zablokuj_ekran();
+        if (__atomic_load_n(&system_pulpit_gotowy, __ATOMIC_ACQUIRE))
+            grafika_obsluz_bezczynnosc();
         skladacz_obrazu_obsluz_dirty();
         odblokuj_ekran();
         /*
@@ -3553,6 +4270,22 @@ extern "C" void kernel_main(uint64_t multiboot_magic,
          * bracket is inert in normal builds and does not alter scheduling.
          * CLI makes the begin/sti-hlt transition atomic with respect to IRQs.
          */
+#if defined(BURSZTYN_TEST_WX) && BURSZTYN_TEST_WX && defined(BURSZTYN_TEST_4CS2) && BURSZTYN_TEST_4CS2
+        if (g_diag4cs2_stres_oczekuje) {   // Faza 4C-S2, wylacznie wariant testowy
+            g_diag4cs2_stres_oczekuje = false;
+            diag4cs2_spij_ms(30000);       // sondy Ring 3 (uruchomione przy pulpicie) koncza sie i sa sprzatane
+            diag4cs2_stres();
+            wypisz_log("[SONDA-4CS2] TESTY ZAKONCZONE");
+        }
+#endif
+#if BURSZTYN_DIAG_SHM_6S4
+        if (g_diag6s4_oczekuje) {   // Faza 6-S.4, wylacznie wariant diagnostyczny
+            g_diag6s4_oczekuje = false;
+            Diag6s4::spij_ms(20000);
+            Diag6s4::przebieg();
+            wypisz_log("[6S4-KVM] TESTY ZAKONCZONE");
+        }
+#endif
         asm volatile("cli" ::: "memory");
         gui_perf_idle_begin();
         scheduler_bezczynnosc_poczatek();   // Menedzer zadan: HLT to bezczynnosc, nie praca PID 0
